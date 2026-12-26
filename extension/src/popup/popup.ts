@@ -26,6 +26,7 @@ const pauseBtn = document.getElementById("btn-pause") as HTMLButtonElement;
 const settingsBtn = document.getElementById("btn-settings") as HTMLButtonElement;
 const targetPeerSelect = document.getElementById("target-peer") as HTMLSelectElement;
 const sendCurrentBtn = document.getElementById("btn-send-current") as HTMLButtonElement;
+const moveModeChk = document.getElementById("chk-move-mode") as HTMLInputElement;
 const dupContainer = document.getElementById("dup-container") as HTMLDivElement;
 
 const shelfModeBtn = document.getElementById("tab-shelf") as HTMLButtonElement;
@@ -92,9 +93,10 @@ function renderStatus(status: LocalBridgeStatus | null, settings: TabBridgeSetti
 
   const family = status.browserFamily;
   const label = settings.profileLabel || `${family}-default`;
+  const sig = status.browserInstanceId.slice(0, 4);
   const color = settings.profileColor || (family === "brave" ? "#ea580c" : "#2563eb");
   myProfileDot.style.backgroundColor = color;
-  myProfileText.textContent = `This profile: ${label}`;
+  myProfileText.textContent = `This profile: ${label} · #${sig}`;
   if (profileEditForm.classList.contains("hidden")) {
     inputProfileName.value = settings.profileLabel;
     inputProfileColor.value = color;
@@ -120,7 +122,8 @@ function renderPeers(peers: ConnectedPeer[]): void {
   for (const peer of peers) {
     const opt = document.createElement("option");
     opt.value = peer.instance_id;
-    opt.textContent = `To: ${peer.profile_label} (${peer.browser_family})`;
+    const sig = peer.instance_id.slice(0, 4);
+    opt.textContent = `To: ${peer.profile_label} #${sig} (${peer.browser_family})`;
     targetPeerSelect.appendChild(opt);
   }
   if (peers.some((p) => p.instance_id === prevValue)) {
@@ -222,6 +225,7 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
   const groups = new Map<
     string,
     {
+      instanceId: string;
       label: string;
       family: string;
       color: string;
@@ -235,6 +239,7 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
     } else {
       const defaultColor = tab.browser_family === "brave" ? "#ea580c" : "#2563eb";
       groups.set(tab.source_instance_id, {
+        instanceId: tab.source_instance_id,
         label: tab.profile_label || tab.browser_family,
         family: tab.browser_family,
         color: tab.profile_color || defaultColor,
@@ -260,7 +265,7 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
     dot.style.backgroundColor = group.color;
 
     const nameEl = document.createElement("span");
-    nameEl.textContent = group.label;
+    nameEl.textContent = `${group.label} #${group.instanceId.slice(0, 4)}`;
 
     const pill = document.createElement("span");
     pill.className = `browser-pill ${group.family === "brave" ? "brave" : ""}`;
@@ -344,7 +349,9 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
 
 function updateSendSelectedButton(): void {
   const count = selectedTabIds.size;
-  sendSelectedBtn.textContent = `Send Selected (${count})`;
+  const verb = moveModeChk.checked ? "Move" : "Send";
+  sendCurrentBtn.textContent = `${verb} Current Tab`;
+  sendSelectedBtn.textContent = `${verb} Selected (${count})`;
   sendSelectedBtn.disabled = count === 0 || targetPeerSelect.disabled;
 }
 
@@ -451,15 +458,21 @@ selectAllChk.addEventListener("change", () => {
   renderLocalTabs();
 });
 
+moveModeChk.addEventListener("change", () => {
+  updateSendSelectedButton();
+});
+
 sendCurrentBtn.addEventListener("click", () => {
+  const move = moveModeChk.checked;
   void chrome.runtime
     .sendMessage({
       action: "send_current_tab",
       targetInstanceId: targetPeerSelect.value,
+      move,
     })
     .then((res: { ok: boolean; error?: string }) => {
       if (res?.ok) {
-        setNotice("Sent current tab");
+        setNotice(move ? "Moved current tab" : "Sent current tab");
       } else {
         errorEl.textContent = res?.error ?? "Transfer failed";
       }
@@ -468,18 +481,20 @@ sendCurrentBtn.addEventListener("click", () => {
 
 sendSelectedBtn.addEventListener("click", () => {
   const ids = Array.from(selectedTabIds);
+  const move = moveModeChk.checked;
   void chrome.runtime
     .sendMessage({
       action: "send_tabs",
       tabIds: ids,
       targetInstanceId: targetPeerSelect.value,
+      move,
     })
     .then((res: { ok: boolean; count?: number; error?: string }) => {
       if (res?.ok) {
         selectedTabIds.clear();
         selectAllChk.checked = false;
         renderLocalTabs();
-        setNotice(`Sent ${res.count ?? ids.length} tab(s)`);
+        setNotice(`${move ? "Moved" : "Sent"} ${res.count ?? ids.length} tab(s)`);
       } else {
         errorEl.textContent = res?.error ?? "Transfer failed";
       }

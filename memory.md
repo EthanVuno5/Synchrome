@@ -82,6 +82,8 @@ tabbridge/
 
 ### Milestone 2 — Selected-Tab Transfer & Usability *(Code & automated tests complete; manual browser verification pending)*
 - [x] Send current tab action (popup **Send Current Tab**, context menu **Send tab to other browser**, shortcut `Cmd+Shift+Y` / `Alt+Shift+T`)
+- [x] Opt-in **Move mode** (popup **Move mode** toggle, context menu **Move tab to other browser (close here)**, command `move-current-tab`; closes source tab only after `ack`)
+- [x] Profile-grouped colored boxes + `#xxxx` short signatures in popup header, destination selector, and box headers
 - [x] Multi-select transfer (**Send Multiple** tab in popup with Select All + **Send Selected**)
 - [x] Destination browser/profile selector (`connected_peers` from `remote_state`)
 - [x] Configurable duplicate URL policy (`always_new`, `focus_existing`, `ask` with inline prompt & queued badge)

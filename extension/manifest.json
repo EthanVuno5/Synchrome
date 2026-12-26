@@ -17,6 +17,9 @@
         "mac": "Command+Shift+Y"
       },
       "description": "Send current tab to other connected browser"
+    },
+    "move-current-tab": {
+      "description": "Move current tab to other connected browser (closes source tab)"
     }
   },
   "background": {

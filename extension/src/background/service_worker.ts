@@ -21,11 +21,14 @@ const STORAGE_REMOTE_TABS = "tabbridge_remote_tabs";
 const STORAGE_CONNECTED_PEERS = "tabbridge_connected_peers";
 const STORAGE_PENDING_DUPS = "tabbridge_pending_duplicates";
 const STORAGE_SEEN_DELIVERIES = "tabbridge_seen_deliveries";
+const STORAGE_PENDING_MOVES = "tabbridge_pending_moves";
 
 const CONTEXT_MENU_SEND_TAB = "tabbridge-send-current-tab";
+const CONTEXT_MENU_MOVE_TAB = "tabbridge-move-current-tab";
 
 let nativePort: chrome.runtime.Port | null = null;
 let pendingSnapshotTimer: number | null = null;
+const pendingMovesInMemory = new Map<string, number[]>();
 
 async function detectBrowserFamily(): Promise<BrowserFamily> {
   const nav = navigator as Navigator & { brave?: { isBrave?: () => Promise<boolean> } };
@@ -216,6 +219,28 @@ async function openUrlWithPolicy(
 async function handleNativeMessage(msg: InboundMessage): Promise<void> {
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "ack" || msg.type === "pong") {
+    if (msg.type === "ack" && msg.event_id) {
+      let tabIdsToClose = pendingMovesInMemory.get(msg.event_id);
+      if (tabIdsToClose) {
+        pendingMovesInMemory.delete(msg.event_id);
+      }
+      const storedMoves = await chrome.storage.local.get(STORAGE_PENDING_MOVES);
+      const pending = (storedMoves[STORAGE_PENDING_MOVES] as Record<string, number[]> | undefined) ?? {};
+      if (!tabIdsToClose && Array.isArray(pending[msg.event_id])) {
+        tabIdsToClose = pending[msg.event_id];
+      }
+      if (pending[msg.event_id]) {
+        delete pending[msg.event_id];
+        await chrome.storage.local.set({ [STORAGE_PENDING_MOVES]: pending });
+      }
+      if (Array.isArray(tabIdsToClose) && tabIdsToClose.length > 0) {
+        try {
+          await chrome.tabs.remove(tabIdsToClose);
+        } catch (err) {
+          await updateStatus({ lastError: `Could not close moved tab: ${String(err)}` });
+        }
+      }
+    }
     await updateStatus({
       connected: true,
       lastEventType: msg.type,
@@ -329,8 +354,9 @@ async function syncState(): Promise<LocalBridgeStatus> {
 
 async function sendTabsToRemote(
   tabIds: number[],
-  targetInstanceId = ""
-): Promise<{ ok: boolean; count?: number; error?: string }> {
+  targetInstanceId = "",
+  move = false
+): Promise<{ ok: boolean; count?: number; moved?: boolean; error?: string }> {
   const settings = await getSettings();
   const instanceId = await getOrCreateInstanceId();
   const allTabs = await chrome.tabs.query({});
@@ -340,12 +366,14 @@ async function sendTabsToRemote(
     (t) => typeof t.id === "number" && tabIds.includes(t.id)
   );
   const redacted: RedactedTab[] = [];
+  const sourceTabIds: number[] = [];
   for (const tab of selected) {
     if (typeof tab.id !== "number") continue;
     const tabInstanceId = idMap[String(tab.id)] ?? crypto.randomUUID();
     const filtered = filterAndRedactTab(tab, tabInstanceId, settings.excludedDomains);
     if (filtered) {
       redacted.push(filtered);
+      sourceTabIds.push(tab.id);
     }
   }
 
@@ -356,24 +384,39 @@ async function sendTabsToRemote(
     };
   }
 
+  const eventId = crypto.randomUUID();
+  const limitedTabs = redacted.slice(0, 50);
+  const limitedSourceIds = sourceTabIds.slice(0, 50);
+
+  if (move) {
+    pendingMovesInMemory.set(eventId, limitedSourceIds);
+    const storedMoves = await chrome.storage.local.get(STORAGE_PENDING_MOVES);
+    const pending = (storedMoves[STORAGE_PENDING_MOVES] as Record<string, number[]> | undefined) ?? {};
+    pending[eventId] = limitedSourceIds;
+    await chrome.storage.local.set({ [STORAGE_PENDING_MOVES]: pending });
+  }
+
   sendToNative({
     protocol_version: PROTOCOL_VERSION,
     type: "transfer_request",
-    event_id: crypto.randomUUID(),
+    event_id: eventId,
     source_instance_id: instanceId,
     target_instance_id: targetInstanceId,
     created_at: new Date().toISOString(),
-    tabs: redacted.slice(0, 50),
+    tabs: limitedTabs,
   });
-  return { ok: true, count: redacted.length };
+  return { ok: true, count: limitedTabs.length, moved: move };
 }
 
-async function sendCurrentTab(targetInstanceId = ""): Promise<{ ok: boolean; error?: string }> {
+async function sendCurrentTab(
+  targetInstanceId = "",
+  move = false
+): Promise<{ ok: boolean; moved?: boolean; error?: string }> {
   const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!activeTab || typeof activeTab.id !== "number") {
     return { ok: false, error: "No active tab found" };
   }
-  return sendTabsToRemote([activeTab.id], targetInstanceId);
+  return sendTabsToRemote([activeTab.id], targetInstanceId, move);
 }
 
 function scheduleSnapshot(): void {
@@ -398,6 +441,11 @@ chrome.runtime.onInstalled.addListener(() => {
       title: "Send tab to other browser",
       contexts: ["page"],
     });
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_MOVE_TAB,
+      title: "Move tab to other browser (close here)",
+      contexts: ["page"],
+    });
   });
   void syncState();
 });
@@ -407,14 +455,19 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === CONTEXT_MENU_SEND_TAB && tab && typeof tab.id === "number") {
-    void sendTabsToRemote([tab.id]);
+  if (!tab || typeof tab.id !== "number") return;
+  if (info.menuItemId === CONTEXT_MENU_SEND_TAB) {
+    void sendTabsToRemote([tab.id], "", false);
+  } else if (info.menuItemId === CONTEXT_MENU_MOVE_TAB) {
+    void sendTabsToRemote([tab.id], "", true);
   }
 });
 
 chrome.commands.onCommand.addListener((command) => {
   if (command === "send-current-tab") {
-    void sendCurrentTab();
+    void sendCurrentTab("", false);
+  } else if (command === "move-current-tab") {
+    void sendCurrentTab("", true);
   }
 });
 
@@ -480,13 +533,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.action === "send_tabs" && Array.isArray(message.tabIds)) {
     const ids = message.tabIds.filter((id: unknown): id is number => typeof id === "number");
     const target = typeof message.targetInstanceId === "string" ? message.targetInstanceId : "";
-    void sendTabsToRemote(ids, target).then(sendResponse);
+    const move = Boolean(message.move);
+    void sendTabsToRemote(ids, target, move).then(sendResponse);
     return true;
   }
 
   if (message?.action === "send_current_tab") {
     const target = typeof message.targetInstanceId === "string" ? message.targetInstanceId : "";
-    void sendCurrentTab(target).then(sendResponse);
+    const move = Boolean(message.move);
+    void sendCurrentTab(target, move).then(sendResponse);
     return true;
   }
 
