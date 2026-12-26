@@ -97,6 +97,10 @@ class BrokerIntegrationTests(unittest.TestCase):
                 self.assertEqual(
                     chrome_peer_state["connected_peers"][0]["instance_id"], "brave-inst-1"
                 )
+                chrome_mirror_state = read_stream_frame(chrome_host.stdout)
+                self.assertIsNotNone(chrome_mirror_state)
+                assert chrome_mirror_state is not None
+                self.assertEqual(chrome_mirror_state["type"], "mirror_state")
 
                 # 3. Brave sends a snapshot; Chrome should receive remote_state
                 write_stream_frame(
@@ -134,6 +138,10 @@ class BrokerIntegrationTests(unittest.TestCase):
                 self.assertEqual(
                     chrome_remote["remote_tabs"][0]["hostname"], "developer.chrome.com"
                 )
+                chrome_mirror_state2 = read_stream_frame(chrome_host.stdout)
+                self.assertIsNotNone(chrome_mirror_state2)
+                assert chrome_mirror_state2 is not None
+                self.assertEqual(chrome_mirror_state2["type"], "mirror_state")
 
                 # 3b. Chrome transfers a tab to Brave; Brave receives transfer_deliver once
                 transferred_tab = {

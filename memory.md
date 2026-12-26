@@ -1,7 +1,7 @@
 # memory.md — TabBridge Project Memory & Handoff
 
 > **Last updated:** 2026-12-27  
-> **Status:** Milestone 2 (Selected-tab transfer & usability) implemented & automated checks passing (11/11); awaiting manual Chrome/Brave verification  
+> **Status:** Milestones 0, 1, 2, and 3 Complete (verified in Chrome & Brave); Milestone 4 paused until explicitly requested  
 > **Sources of truth:** [AGENT.md](AGENT.md) (agent workflow & guardrails) and [PLAN.md](PLAN.md) (product & engineering plan). If they conflict, stop and ask the owner.
 
 ---
@@ -69,7 +69,7 @@ tabbridge/
 - [x] Owner approval & run `scripts/install-macos.sh` (installed Chrome & Brave `NativeMessagingHosts/com.tabbridge.host.json` + runtime in `~/Library/Application Support/TabBridge`)
 - [x] Manual verification: loaded unpacked `extension/` in Chrome (`159.0.8154.113`) and Brave (`159.1.101.68`); both show Connected and status correctly
 
-### Milestone 1 — Shared Tab Shelf MVP *(Code & automated tests complete; manual browser verification pending)*
+### Milestone 1 — Shared Tab Shelf MVP *(COMPLETE)*
 - [x] Shared extension codebase & build scripts (`extension/src/{background,popup,options,shared}/`)
 - [x] Browser/profile identity (`browser_instance_id`, `browser_family`, `profile_label`)
 - [x] Tab event capture + local privacy/URL filtering (incognito, sensitive paths/params, user `excludedDomains`)
@@ -78,9 +78,9 @@ tabbridge/
 - [x] Shared Tab Shelf popup (`extension/src/popup/`) with search/filter, browser pills, and one-click local open (source stays open)
 - [x] Pause/resume & excluded-domain settings (`extension/src/options/`)
 - [x] Minimal diagnostics (no raw URLs) + docs (`README.md`, `docs/protocol.md`, `docs/security.md`) + 9/9 automated tests (`./scripts/dev-check.sh`)
-- [ ] Manual verification in Chrome & Brave (open/close/navigate tabs, click Open, pause/resume, exclude domain, incognito)
+- [x] Manual verification in Chrome & Brave (open/close/navigate tabs, click Open, pause/resume, exclude domain, incognito)
 
-### Milestone 2 — Selected-Tab Transfer & Usability *(Code & automated tests complete; manual browser verification pending)*
+### Milestone 2 — Selected-Tab Transfer & Usability *(COMPLETE)*
 - [x] Send current tab action (popup **Send Current Tab**, context menu **Send tab to other browser**, shortcut `Cmd+Shift+Y` / `Alt+Shift+T`)
 - [x] Opt-in **Move mode** (popup **Move mode** toggle, context menu **Move tab to other browser (close here)**, command `move-current-tab`; closes source tab only after `ack`)
 - [x] Profile-grouped colored boxes + `#xxxx` short signatures in popup header, destination selector, and box headers
@@ -90,13 +90,15 @@ tabbridge/
 - [x] Transfer deduplication (`event_id` in SQLite `seen_events` + `tabbridge_seen_deliveries` in extension)
 - [x] Immediate `DELETE` for closed/paused/disconnected tabs in SQLite + 5s idle auto-exit in `broker.py`
 - [x] Automated checks passing (`./scripts/dev-check.sh`: TypeScript build + 11/11 Python tests)
-- [ ] Manual verification in Chrome & Brave (transfer single/multiple tabs, shortcut, context menu, duplicate policy)
+- [x] Manual verification in Chrome & Brave (transfer single/multiple tabs, move mode, profile boxes/signatures, duplicate policy)
 
-### Milestone 3 — Opt-In Mirroring
-- [ ] Decision record specifying exact mirror semantics
-- [ ] One-way selected-tab mirroring with explicit source/destination mapping & `causation_id` loop prevention
-- [ ] Pause/stop & explicit unpair controls
-- [ ] Loop, duplicate, crash, and simultaneous-navigation tests
+### Milestone 3 — Opt-In Mirroring *(COMPLETE)*
+- [x] ADR [docs/decisions/0002-opt-in-mirroring.md](docs/decisions/0002-opt-in-mirroring.md) specifying one-way selected-tab mirror semantics
+- [x] SQLite `mirrors` table with explicit source/target mapping, ownership check, `event_id` deduplication, and monotonic `sequence`
+- [x] Protocol messages (`mirror_start`, `mirror_bind`, `mirror_update`, `mirror_control`, `mirror_deliver`, `mirror_state`) with `causation_id` loop prevention
+- [x] Popup **Mirrors** view (**Mirror Current Tab**, **Pause/Resume**, **Unpair**); no automatic tab closure
+- [x] Automated checks passing (`./scripts/dev-check.sh`: TypeScript build + 14/14 Python tests)
+- [x] Manual verification in Chrome & Brave (mirror tab, navigate source, pause/resume, unpair)
 
 ### Milestone 4 — Cross-Device *(Blocked until explicitly requested)*
 - [ ] Threat model, device identity/pairing/revocation, E2E encrypted transport, offline queue

@@ -3,9 +3,12 @@ import {
   NATIVE_HOST_NAME,
   PROTOCOL_VERSION,
   type BrowserFamily,
+  type BrowserMirrorInfo,
   type ConnectedPeer,
   type InboundMessage,
   type LocalBridgeStatus,
+  type MirrorAction,
+  type MirrorInfo,
   type OutboundMessage,
   type PendingDuplicateTransfer,
   type RedactedTab,
@@ -22,13 +25,25 @@ const STORAGE_CONNECTED_PEERS = "tabbridge_connected_peers";
 const STORAGE_PENDING_DUPS = "tabbridge_pending_duplicates";
 const STORAGE_SEEN_DELIVERIES = "tabbridge_seen_deliveries";
 const STORAGE_PENDING_MOVES = "tabbridge_pending_moves";
+const STORAGE_MIRRORS = "tabbridge_mirrors";
+const STORAGE_BROWSER_MIRRORS = "tabbridge_browser_mirrors";
+const STORAGE_MIRROR_TARGETS = "tabbridge_mirror_targets";
+const STORAGE_MIRROR_SEQS = "tabbridge_mirror_sequences";
 
-const CONTEXT_MENU_SEND_TAB = "tabbridge-send-current-tab";
-const CONTEXT_MENU_MOVE_TAB = "tabbridge-move-current-tab";
+const CONTEXT_MENU_SEND_PARENT = "tabbridge-send-menu";
+const CONTEXT_MENU_MOVE_PARENT = "tabbridge-move-menu";
+const CONTEXT_MENU_SEND_PREFIX = "tabbridge-send-to:";
+const CONTEXT_MENU_MOVE_PREFIX = "tabbridge-move-to:";
 
 let nativePort: chrome.runtime.Port | null = null;
 let pendingSnapshotTimer: number | null = null;
+let menuRebuildQueue: Promise<void> = Promise.resolve();
+let inboundMessageQueue: Promise<void> = Promise.resolve();
 const pendingMovesInMemory = new Map<string, number[]>();
+const suppressedMirrorNavigations = new Map<number, { url: string; expiresAt: number }>();
+const suppressedMirrorCloses = new Set<number>();
+const closingMirrorTabIds = new Set<number>();
+const inFlightMirrorStarts = new Set<string>();
 
 async function detectBrowserFamily(): Promise<BrowserFamily> {
   const nav = navigator as Navigator & { brave?: { isBrave?: () => Promise<boolean> } };
@@ -114,7 +129,9 @@ function ensurePort(): chrome.runtime.Port {
   }
   const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
   port.onMessage.addListener((raw: unknown) => {
-    void handleNativeMessage(raw as InboundMessage);
+    inboundMessageQueue = inboundMessageQueue
+      .then(() => handleNativeMessage(raw as InboundMessage))
+      .catch(() => undefined);
   });
   port.onDisconnect.addListener(() => {
     const errMsg = chrome.runtime.lastError?.message ?? "Native host disconnected";
@@ -251,10 +268,12 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
       lastError: null,
     });
   } else if (msg.type === "remote_state") {
+    const peers = msg.connected_peers ?? [];
     await chrome.storage.local.set({
       [STORAGE_REMOTE_TABS]: msg.remote_tabs,
-      [STORAGE_CONNECTED_PEERS]: msg.connected_peers ?? [],
+      [STORAGE_CONNECTED_PEERS]: peers,
     });
+    rebuildContextMenus(peers);
     await updateStatus({
       connected: true,
       lastEventType: "remote_state",
@@ -274,6 +293,109 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
         hostname: tab.hostname,
         title: tab.title,
       });
+    }
+  } else if (msg.type === "mirror_state") {
+    inFlightMirrorStarts.clear();
+    await chrome.storage.local.set({
+      [STORAGE_MIRRORS]: msg.mirrors,
+      [STORAGE_BROWSER_MIRRORS]: msg.browser_mirrors ?? [],
+    });
+    void ensureBrowserMirrorTabs();
+  } else if (msg.type === "mirror_deliver") {
+    const isNew = await markDeliverySeen(msg.causation_id);
+    if (!isNew) return;
+    const stored = await chrome.storage.local.get([
+      STORAGE_MIRROR_TARGETS,
+      STORAGE_MIRRORS,
+      STORAGE_TAB_IDS,
+    ]);
+    const targetMap = (stored[STORAGE_MIRROR_TARGETS] as Record<string, number> | undefined) ?? {};
+    const mirrors = (stored[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [];
+    const idMap = (stored[STORAGE_TAB_IDS] as Record<string, string> | undefined) ?? {};
+
+    const resolveLocalTabId = (): number | undefined => {
+      if (typeof targetMap[msg.mirror_id] === "number") {
+        return targetMap[msg.mirror_id];
+      }
+      if (msg.target_tab_instance_id) {
+        const directEntry = Object.entries(idMap).find(
+          ([, instTabId]) => instTabId === msg.target_tab_instance_id
+        );
+        if (directEntry) return Number(directEntry[0]);
+        const numericId = Number(msg.target_tab_instance_id);
+        if (Number.isInteger(numericId) && numericId > 0) return numericId;
+      }
+      const mirror = mirrors.find((m) => m.mirror_id === msg.mirror_id);
+      if (mirror) {
+        const entry = Object.entries(idMap).find(
+          ([, instTabId]) => instTabId === mirror.source_tab_instance_id
+        );
+        if (entry) return Number(entry[0]);
+      }
+      return undefined;
+    };
+
+    if (msg.mode === "close") {
+      const localTabId = resolveLocalTabId();
+      if (typeof localTabId === "number") {
+        suppressedMirrorCloses.add(localTabId);
+        closingMirrorTabIds.add(localTabId);
+        delete targetMap[msg.mirror_id];
+        await chrome.storage.local.set({ [STORAGE_MIRROR_TARGETS]: targetMap });
+        await chrome.tabs.remove(localTabId).catch(() => {
+          closingMirrorTabIds.delete(localTabId);
+        });
+      }
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(msg.url);
+    } catch {
+      return;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return;
+    }
+    if (msg.mode === "open") {
+      const created = await chrome.tabs.create({
+        url: msg.url,
+        active: Boolean(msg.focus_on_update),
+      });
+      if (typeof created.id === "number") {
+        if (msg.focus_on_update) {
+          await chrome.windows.update(created.windowId, { focused: true }).catch(() => undefined);
+        }
+        targetMap[msg.mirror_id] = created.id;
+        await chrome.storage.local.set({ [STORAGE_MIRROR_TARGETS]: targetMap });
+        const instanceId = await getOrCreateInstanceId();
+        sendToNative({
+          protocol_version: PROTOCOL_VERSION,
+          type: "mirror_bind",
+          event_id: crypto.randomUUID(),
+          source_instance_id: instanceId,
+          mirror_id: msg.mirror_id,
+          target_tab_instance_id: String(created.id),
+          created_at: new Date().toISOString(),
+        });
+      }
+    } else if (msg.mode === "update") {
+      const localTabId = resolveLocalTabId();
+      if (typeof localTabId === "number") {
+        suppressedMirrorNavigations.set(localTabId, {
+          url: msg.url,
+          expiresAt: Date.now() + 5000,
+        });
+        const updateProps: chrome.tabs.UpdateProperties = { url: msg.url };
+        if (msg.focus_on_update) {
+          updateProps.active = true;
+        }
+        const updatedTab = await chrome.tabs.update(localTabId, updateProps).catch(() => null);
+        if (updatedTab && msg.focus_on_update) {
+          await chrome.windows.update(updatedTab.windowId, { focused: true }).catch(() => undefined);
+        }
+      }
     }
   } else if (msg.type === "error") {
     await updateStatus({
@@ -419,6 +541,254 @@ async function sendCurrentTab(
   return sendTabsToRemote([activeTab.id], targetInstanceId, move);
 }
 
+async function getOrAssignTabInstanceId(tabId: number): Promise<string> {
+  const stored = await chrome.storage.local.get(STORAGE_TAB_IDS);
+  const existing = (stored[STORAGE_TAB_IDS] as Record<string, string> | undefined) ?? {};
+  const key = String(tabId);
+  if (existing[key]) {
+    return existing[key];
+  }
+  const created = crypto.randomUUID();
+  existing[key] = created;
+  await chrome.storage.local.set({ [STORAGE_TAB_IDS]: existing });
+  return created;
+}
+
+async function startMirrorForTab(
+  tabId: number,
+  targetInstanceId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!targetInstanceId) {
+    return { ok: false, error: "Select a destination browser first." };
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || typeof tab.id !== "number") {
+    return { ok: false, error: "Tab not found" };
+  }
+  const settings = await getSettings();
+  const tabInstanceId = await getOrAssignTabInstanceId(tab.id);
+  const filtered = filterAndRedactTab(tab, tabInstanceId, settings.excludedDomains);
+  if (!filtered) {
+    return { ok: false, error: "Tab is excluded or private and cannot be mirrored." };
+  }
+  const instanceId = await getOrCreateInstanceId();
+  const storedMirrors = await chrome.storage.local.get(STORAGE_MIRRORS);
+  const mirrors = (storedMirrors[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [];
+  const exists = mirrors.some(
+    (m) =>
+      m.source_instance_id === instanceId &&
+      m.source_tab_instance_id === tabInstanceId &&
+      m.target_instance_id === targetInstanceId
+  );
+  const key = `${tabInstanceId}->${targetInstanceId}`;
+  if (exists || inFlightMirrorStarts.has(key)) {
+    return { ok: true };
+  }
+  inFlightMirrorStarts.add(key);
+
+  sendToNative({
+    protocol_version: PROTOCOL_VERSION,
+    type: "mirror_start",
+    event_id: crypto.randomUUID(),
+    source_instance_id: instanceId,
+    target_instance_id: targetInstanceId,
+    mirror_id: crypto.randomUUID(),
+    created_at: new Date().toISOString(),
+    tab: filtered,
+  });
+  return { ok: true };
+}
+
+async function ensureBrowserMirrorTabs(): Promise<void> {
+  const settings = await getSettings();
+  if (!settings.enabled) return;
+  const instanceId = await getOrCreateInstanceId();
+  const stored = await chrome.storage.local.get([
+    STORAGE_BROWSER_MIRRORS,
+    STORAGE_MIRRORS,
+    STORAGE_MIRROR_TARGETS,
+  ]);
+  const rules = (stored[STORAGE_BROWSER_MIRRORS] as BrowserMirrorInfo[] | undefined) ?? [];
+  const activeRules = rules.filter((r) => !r.is_paused && r.source_instance_id === instanceId);
+  if (activeRules.length === 0) return;
+
+  const mirrors = (stored[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [];
+  const targetMap = (stored[STORAGE_MIRROR_TARGETS] as Record<string, number> | undefined) ?? {};
+  const targetLocalTabIds = new Set(Object.values(targetMap));
+
+  const allTabs = await chrome.tabs.query({});
+  const idMap = await mapTabIds(allTabs);
+
+  for (const rule of activeRules) {
+    for (const tab of allTabs) {
+      if (typeof tab.id !== "number") continue;
+      if (targetLocalTabIds.has(tab.id) || closingMirrorTabIds.has(tab.id)) continue;
+      const tabInstId = idMap[String(tab.id)];
+      if (!tabInstId) continue;
+      const alreadyMirrored = mirrors.some(
+        (m) =>
+          m.source_instance_id === instanceId &&
+          m.source_tab_instance_id === tabInstId &&
+          m.target_instance_id === rule.target_instance_id
+      );
+      const key = `${tabInstId}->${rule.target_instance_id}`;
+      if (alreadyMirrored || inFlightMirrorStarts.has(key)) continue;
+      const filtered = filterAndRedactTab(tab, tabInstId, settings.excludedDomains);
+      if (!filtered) continue;
+
+      inFlightMirrorStarts.add(key);
+      sendToNative({
+        protocol_version: PROTOCOL_VERSION,
+        type: "mirror_start",
+        event_id: crypto.randomUUID(),
+        source_instance_id: instanceId,
+        target_instance_id: rule.target_instance_id,
+        mirror_id: crypto.randomUUID(),
+        created_at: new Date().toISOString(),
+        tab: filtered,
+      });
+    }
+  }
+}
+
+async function startMirrorForCurrentTab(
+  targetInstanceId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!activeTab || typeof activeTab.id !== "number") {
+    return { ok: false, error: "No active tab found" };
+  }
+  return startMirrorForTab(activeTab.id, targetInstanceId);
+}
+
+async function findLocalTabIdForMirror(mirrorId: string): Promise<number | null> {
+  const instanceId = await getOrCreateInstanceId();
+  const stored = await chrome.storage.local.get([
+    STORAGE_MIRRORS,
+    STORAGE_MIRROR_TARGETS,
+    STORAGE_TAB_IDS,
+  ]);
+  const mirrors = (stored[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [];
+  const targetMap = (stored[STORAGE_MIRROR_TARGETS] as Record<string, number> | undefined) ?? {};
+  const idMap = (stored[STORAGE_TAB_IDS] as Record<string, string> | undefined) ?? {};
+
+  const mirror = mirrors.find((m) => m.mirror_id === mirrorId);
+  if (!mirror) return null;
+  if (mirror.target_instance_id === instanceId && typeof targetMap[mirrorId] === "number") {
+    return targetMap[mirrorId] ?? null;
+  }
+  if (mirror.source_instance_id === instanceId) {
+    const entry = Object.entries(idMap).find(
+      ([, instTabId]) => instTabId === mirror.source_tab_instance_id
+    );
+    if (entry) return Number(entry[0]);
+  }
+  return null;
+}
+
+async function maybeSendMirrorUpdate(
+  tabId: number,
+  force = false,
+  onlyMirrorId?: string
+): Promise<boolean> {
+  const settings = await getSettings();
+  if (!settings.enabled && !force) return false;
+  const instanceId = await getOrCreateInstanceId();
+  const stored = await chrome.storage.local.get([
+    STORAGE_MIRRORS,
+    STORAGE_TAB_IDS,
+    STORAGE_MIRROR_TARGETS,
+    STORAGE_MIRROR_SEQS,
+  ]);
+  const mirrors = (stored[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [];
+  const idMap = (stored[STORAGE_TAB_IDS] as Record<string, string> | undefined) ?? {};
+  const targetMap = (stored[STORAGE_MIRROR_TARGETS] as Record<string, number> | undefined) ?? {};
+  const tabInstanceId = idMap[String(tabId)] ?? String(tabId);
+
+  const matching = mirrors.filter((m) => {
+    if (onlyMirrorId && m.mirror_id !== onlyMirrorId) return false;
+    if (m.is_paused && !force) return false;
+    const isSource = m.source_instance_id === instanceId && m.source_tab_instance_id === tabInstanceId;
+    const isTwoWayTarget =
+      m.is_two_way && m.target_instance_id === instanceId && targetMap[m.mirror_id] === tabId;
+    return isSource || isTwoWayTarget;
+  });
+  if (matching.length === 0) return false;
+
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return false;
+
+  if (!force) {
+    const suppressed = suppressedMirrorNavigations.get(tabId);
+    if (suppressed && suppressed.expiresAt > Date.now() && suppressed.url === tab.url) {
+      suppressedMirrorNavigations.delete(tabId);
+      return false;
+    }
+  }
+
+  const filtered = filterAndRedactTab(tab, tabInstanceId, settings.excludedDomains);
+  if (!filtered) return false;
+
+  const seqMap = (stored[STORAGE_MIRROR_SEQS] as Record<string, number> | undefined) ?? {};
+  for (const m of matching) {
+    const nextSeq = (seqMap[m.mirror_id] ?? 0) + 1;
+    seqMap[m.mirror_id] = nextSeq;
+    sendToNative({
+      protocol_version: PROTOCOL_VERSION,
+      type: "mirror_update",
+      event_id: crypto.randomUUID(),
+      source_instance_id: instanceId,
+      mirror_id: m.mirror_id,
+      sequence: nextSeq,
+      force,
+      created_at: new Date().toISOString(),
+      tab: filtered,
+    });
+  }
+  await chrome.storage.local.set({ [STORAGE_MIRROR_SEQS]: seqMap });
+  return true;
+}
+
+async function handleMirrorTabClosed(closedTabId: number): Promise<void> {
+  closingMirrorTabIds.delete(closedTabId);
+  if (suppressedMirrorCloses.has(closedTabId)) {
+    suppressedMirrorCloses.delete(closedTabId);
+    return;
+  }
+  const instanceId = await getOrCreateInstanceId();
+  const stored = await chrome.storage.local.get([
+    STORAGE_MIRRORS,
+    STORAGE_TAB_IDS,
+    STORAGE_MIRROR_TARGETS,
+  ]);
+  const mirrors = (stored[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [];
+  const idMap = (stored[STORAGE_TAB_IDS] as Record<string, string> | undefined) ?? {};
+  const targetMap = (stored[STORAGE_MIRROR_TARGETS] as Record<string, number> | undefined) ?? {};
+  const tabInstanceId = idMap[String(closedTabId)];
+
+  for (const m of mirrors) {
+    const isSource = Boolean(
+      tabInstanceId && m.source_instance_id === instanceId && m.source_tab_instance_id === tabInstanceId
+    );
+    const isTarget = m.target_instance_id === instanceId && targetMap[m.mirror_id] === closedTabId;
+    if (isSource || isTarget) {
+      if (isTarget) {
+        delete targetMap[m.mirror_id];
+        await chrome.storage.local.set({ [STORAGE_MIRROR_TARGETS]: targetMap });
+      }
+      sendToNative({
+        protocol_version: PROTOCOL_VERSION,
+        type: "mirror_control",
+        event_id: crypto.randomUUID(),
+        source_instance_id: instanceId,
+        mirror_id: m.mirror_id,
+        action: "tab_closed",
+        created_at: new Date().toISOString(),
+      });
+    }
+  }
+}
+
 function scheduleSnapshot(): void {
   if (pendingSnapshotTimer !== null) {
     clearTimeout(pendingSnapshotTimer);
@@ -427,39 +797,99 @@ function scheduleSnapshot(): void {
     pendingSnapshotTimer = null;
     void getSettings().then((settings) => {
       if (settings.enabled) {
-        void syncState();
+        void syncState().then(() => ensureBrowserMirrorTabs());
       }
     });
   }, 250) as unknown as number;
 }
 
+function rebuildContextMenus(peers: ConnectedPeer[]): void {
+  menuRebuildQueue = menuRebuildQueue.then(
+    () =>
+      new Promise<void>((resolve) => {
+        chrome.contextMenus.removeAll(() => {
+          const contexts: [chrome.contextMenus.ContextType, ...chrome.contextMenus.ContextType[]] = [
+            "page",
+            "action",
+          ];
+          chrome.contextMenus.create({
+            id: CONTEXT_MENU_SEND_PARENT,
+            title: "Send tab to…",
+            contexts,
+          });
+          chrome.contextMenus.create({
+            id: CONTEXT_MENU_MOVE_PARENT,
+            title: "Move tab to… (close here)",
+            contexts,
+          });
+
+          if (peers.length === 0) {
+            chrome.contextMenus.create({
+              id: `${CONTEXT_MENU_SEND_PREFIX}none`,
+              parentId: CONTEXT_MENU_SEND_PARENT,
+              title: "No destination browser connected",
+              enabled: false,
+              contexts,
+            });
+            chrome.contextMenus.create({
+              id: `${CONTEXT_MENU_MOVE_PREFIX}none`,
+              parentId: CONTEXT_MENU_MOVE_PARENT,
+              title: "No destination browser connected",
+              enabled: false,
+              contexts,
+            });
+          } else {
+            for (const peer of peers) {
+              const label = `${peer.profile_label} #${peer.instance_id.slice(0, 4)} (${peer.browser_family})`;
+              chrome.contextMenus.create({
+                id: `${CONTEXT_MENU_SEND_PREFIX}${peer.instance_id}`,
+                parentId: CONTEXT_MENU_SEND_PARENT,
+                title: label,
+                contexts,
+              });
+              chrome.contextMenus.create({
+                id: `${CONTEXT_MENU_MOVE_PREFIX}${peer.instance_id}`,
+                parentId: CONTEXT_MENU_MOVE_PARENT,
+                title: label,
+                contexts,
+              });
+            }
+          }
+          resolve();
+        });
+      })
+  );
+}
+
 // Register all listeners synchronously at module top level (MV3 requirement).
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: CONTEXT_MENU_SEND_TAB,
-      title: "Send tab to other browser",
-      contexts: ["page"],
-    });
-    chrome.contextMenus.create({
-      id: CONTEXT_MENU_MOVE_TAB,
-      title: "Move tab to other browser (close here)",
-      contexts: ["page"],
-    });
-  });
+  rebuildContextMenus([]);
   void syncState();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  void chrome.storage.local.get(STORAGE_CONNECTED_PEERS).then((res) => {
+    const peers = (res[STORAGE_CONNECTED_PEERS] as ConnectedPeer[] | undefined) ?? [];
+    rebuildContextMenus(peers);
+  });
   void syncState();
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (!tab || typeof tab.id !== "number") return;
-  if (info.menuItemId === CONTEXT_MENU_SEND_TAB) {
-    void sendTabsToRemote([tab.id], "", false);
-  } else if (info.menuItemId === CONTEXT_MENU_MOVE_TAB) {
-    void sendTabsToRemote([tab.id], "", true);
+  const menuId = String(info.menuItemId);
+  const isSend = menuId.startsWith(CONTEXT_MENU_SEND_PREFIX);
+  const isMove = menuId.startsWith(CONTEXT_MENU_MOVE_PREFIX);
+  if (!isSend && !isMove) return;
+
+  const targetId = menuId.slice(
+    isSend ? CONTEXT_MENU_SEND_PREFIX.length : CONTEXT_MENU_MOVE_PREFIX.length
+  );
+  if (!targetId || targetId === "none") return;
+
+  if (tab && typeof tab.id === "number") {
+    void sendTabsToRemote([tab.id], targetId, isMove);
+  } else {
+    void sendCurrentTab(targetId, isMove);
   }
 });
 
@@ -475,13 +905,17 @@ chrome.tabs.onCreated.addListener(() => {
   scheduleSnapshot();
 });
 
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) {
+    void maybeSendMirrorUpdate(tabId);
+  }
   if (changeInfo.url || changeInfo.title || changeInfo.status === "complete") {
     scheduleSnapshot();
   }
 });
 
-chrome.tabs.onRemoved.addListener(() => {
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void handleMirrorTabClosed(tabId);
   scheduleSnapshot();
 });
 
@@ -493,6 +927,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         STORAGE_REMOTE_TABS,
         STORAGE_CONNECTED_PEERS,
         STORAGE_PENDING_DUPS,
+        STORAGE_MIRRORS,
+        STORAGE_BROWSER_MIRRORS,
       ]),
       getSettings(),
     ]).then(([stored, settings]) => {
@@ -502,9 +938,113 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         connectedPeers: (stored[STORAGE_CONNECTED_PEERS] as ConnectedPeer[] | undefined) ?? [],
         pendingDuplicates:
           (stored[STORAGE_PENDING_DUPS] as PendingDuplicateTransfer[] | undefined) ?? [],
+        mirrors: (stored[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [],
+        browserMirrors: (stored[STORAGE_BROWSER_MIRRORS] as BrowserMirrorInfo[] | undefined) ?? [],
         settings,
       });
     });
+    return true;
+  }
+
+  if (message?.action === "browser_mirror_start") {
+    const target = typeof message.targetInstanceId === "string" ? message.targetInstanceId : "";
+    if (!target) {
+      sendResponse({ ok: false, error: "Select a destination browser first." });
+      return true;
+    }
+    void getOrCreateInstanceId().then((instanceId) => {
+      sendToNative({
+        protocol_version: PROTOCOL_VERSION,
+        type: "browser_mirror_start",
+        event_id: crypto.randomUUID(),
+        source_instance_id: instanceId,
+        target_instance_id: target,
+        rule_id: crypto.randomUUID(),
+        created_at: new Date().toISOString(),
+      });
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (message?.action === "browser_mirror_control" && typeof message.ruleId === "string") {
+    const action = message.controlAction as
+      | "pause"
+      | "resume"
+      | "unpair"
+      | "toggle_two_way"
+      | "toggle_focus"
+      | "toggle_sync_close";
+    void getOrCreateInstanceId().then((instanceId) => {
+      sendToNative({
+        protocol_version: PROTOCOL_VERSION,
+        type: "browser_mirror_control",
+        event_id: crypto.randomUUID(),
+        source_instance_id: instanceId,
+        rule_id: message.ruleId,
+        action,
+        created_at: new Date().toISOString(),
+      });
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (message?.action === "mirror_current_tab") {
+    const target = typeof message.targetInstanceId === "string" ? message.targetInstanceId : "";
+    void startMirrorForCurrentTab(target).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === "mirror_tab" && typeof message.tabId === "number") {
+    const target = typeof message.targetInstanceId === "string" ? message.targetInstanceId : "";
+    void startMirrorForTab(message.tabId, target).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === "mirror_control" && typeof message.mirrorId === "string") {
+    const action = message.controlAction as MirrorAction;
+    void getOrCreateInstanceId().then((instanceId) => {
+      sendToNative({
+        protocol_version: PROTOCOL_VERSION,
+        type: "mirror_control",
+        event_id: crypto.randomUUID(),
+        source_instance_id: instanceId,
+        mirror_id: message.mirrorId,
+        action,
+        created_at: new Date().toISOString(),
+      });
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (message?.action === "mirror_sync_now" && typeof message.mirrorId === "string") {
+    void (async () => {
+      const tabId = await findLocalTabIdForMirror(message.mirrorId);
+      if (typeof tabId !== "number") {
+        sendResponse({ ok: false, error: "Paired tab is not open in this browser." });
+        return;
+      }
+      const ok = await maybeSendMirrorUpdate(tabId, true, message.mirrorId);
+      sendResponse(ok ? { ok: true } : { ok: false, error: "Could not sync this tab." });
+    })();
+    return true;
+  }
+
+  if (message?.action === "mirror_focus_tab" && typeof message.mirrorId === "string") {
+    void (async () => {
+      const tabId = await findLocalTabIdForMirror(message.mirrorId);
+      if (typeof tabId !== "number") {
+        sendResponse({ ok: false, error: "Paired tab is not open in this browser." });
+        return;
+      }
+      const tab = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
+      if (tab) {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined);
+      }
+      sendResponse({ ok: Boolean(tab) });
+    })();
     return true;
   }
 

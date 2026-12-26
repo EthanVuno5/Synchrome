@@ -65,6 +65,42 @@ export interface PauseMessage {
 }
 
 export type DuplicatePolicy = "always_new" | "focus_existing" | "ask";
+export type MirrorAction =
+  | "pause"
+  | "resume"
+  | "unpair"
+  | "tab_closed"
+  | "toggle_two_way"
+  | "toggle_focus"
+  | "toggle_sync_close";
+
+export interface MirrorInfo {
+  mirror_id: string;
+  source_instance_id: string;
+  source_tab_instance_id: string;
+  source_profile_label: string;
+  target_instance_id: string;
+  target_tab_instance_id: string | null;
+  target_profile_label: string;
+  last_hostname: string;
+  last_title: string;
+  is_paused: boolean;
+  is_two_way: boolean;
+  focus_on_update: boolean;
+  sync_close: boolean;
+}
+
+export interface BrowserMirrorInfo {
+  rule_id: string;
+  source_instance_id: string;
+  source_profile_label: string;
+  target_instance_id: string;
+  target_profile_label: string;
+  is_paused: boolean;
+  is_two_way: boolean;
+  focus_on_update: boolean;
+  sync_close: boolean;
+}
 
 export interface ConnectedPeer {
   instance_id: string;
@@ -102,13 +138,82 @@ export interface TransferRequestMessage {
   tabs: RedactedTab[];
 }
 
+export interface MirrorStartMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "mirror_start";
+  event_id: string;
+  source_instance_id: string;
+  target_instance_id: string;
+  mirror_id: string;
+  created_at: string;
+  tab: RedactedTab;
+}
+
+export interface MirrorBindMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "mirror_bind";
+  event_id: string;
+  source_instance_id: string;
+  mirror_id: string;
+  target_tab_instance_id: string;
+  created_at: string;
+}
+
+export interface MirrorUpdateMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "mirror_update";
+  event_id: string;
+  source_instance_id: string;
+  mirror_id: string;
+  sequence: number;
+  force: boolean;
+  created_at: string;
+  tab: RedactedTab;
+}
+
+export interface MirrorControlMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "mirror_control";
+  event_id: string;
+  source_instance_id: string;
+  mirror_id: string;
+  action: MirrorAction;
+  created_at: string;
+}
+
+export interface BrowserMirrorStartMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "browser_mirror_start";
+  event_id: string;
+  source_instance_id: string;
+  target_instance_id: string;
+  rule_id: string;
+  created_at: string;
+}
+
+export interface BrowserMirrorControlMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "browser_mirror_control";
+  event_id: string;
+  source_instance_id: string;
+  rule_id: string;
+  action: "pause" | "resume" | "unpair" | "toggle_two_way" | "toggle_focus" | "toggle_sync_close";
+  created_at: string;
+}
+
 export type OutboundMessage =
   | HelloMessage
   | PingMessage
   | SnapshotMessage
   | PauseMessage
   | GetStateMessage
-  | TransferRequestMessage;
+  | TransferRequestMessage
+  | MirrorStartMessage
+  | MirrorBindMessage
+  | MirrorUpdateMessage
+  | MirrorControlMessage
+  | BrowserMirrorStartMessage
+  | BrowserMirrorControlMessage;
 
 export interface InboundAckMessage {
   protocol_version: number;
@@ -141,6 +246,28 @@ export interface InboundTransferDeliverMessage {
   tabs: RedactedTab[];
 }
 
+export interface InboundMirrorDeliverMessage {
+  protocol_version: number;
+  type: "mirror_deliver";
+  event_id: string;
+  causation_id: string;
+  mirror_id: string;
+  mode: "open" | "update" | "close";
+  focus_on_update: boolean;
+  source_instance_id: string;
+  target_tab_instance_id: string | null;
+  url: string;
+  title: string;
+}
+
+export interface InboundMirrorStateMessage {
+  protocol_version: number;
+  type: "mirror_state";
+  event_id: string;
+  mirrors: MirrorInfo[];
+  browser_mirrors?: BrowserMirrorInfo[];
+}
+
 export interface InboundErrorMessage {
   protocol_version: number;
   type: "error";
@@ -152,6 +279,8 @@ export type InboundMessage =
   | InboundAckMessage
   | InboundRemoteStateMessage
   | InboundTransferDeliverMessage
+  | InboundMirrorDeliverMessage
+  | InboundMirrorStateMessage
   | InboundErrorMessage;
 
 export interface LocalBridgeStatus {

@@ -91,6 +91,89 @@ TRANSFER_REQUEST_FIELDS = frozenset(
         "tabs",
     }
 )
+MIRROR_START_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "target_instance_id",
+        "mirror_id",
+        "created_at",
+        "tab",
+    }
+)
+MIRROR_BIND_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "mirror_id",
+        "target_tab_instance_id",
+        "created_at",
+    }
+)
+MIRROR_UPDATE_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "mirror_id",
+        "sequence",
+        "force",
+        "created_at",
+        "tab",
+    }
+)
+MIRROR_CONTROL_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "mirror_id",
+        "action",
+        "created_at",
+    }
+)
+ALLOWED_MIRROR_ACTIONS = frozenset(
+    {
+        "pause",
+        "resume",
+        "unpair",
+        "tab_closed",
+        "toggle_two_way",
+        "toggle_focus",
+        "toggle_sync_close",
+    }
+)
+BROWSER_MIRROR_START_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "target_instance_id",
+        "rule_id",
+        "created_at",
+    }
+)
+BROWSER_MIRROR_CONTROL_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "rule_id",
+        "action",
+        "created_at",
+    }
+)
+ALLOWED_BROWSER_MIRROR_ACTIONS = frozenset(
+    {"pause", "resume", "unpair", "toggle_two_way", "toggle_focus", "toggle_sync_close"}
+)
 TAB_FIELDS = frozenset(
     {
         "tab_instance_id",
@@ -200,6 +283,18 @@ def validate_message(raw: Any) -> dict[str, Any]:
         expected = GET_STATE_FIELDS
     elif msg_type == "transfer_request":
         expected = TRANSFER_REQUEST_FIELDS
+    elif msg_type == "mirror_start":
+        expected = MIRROR_START_FIELDS
+    elif msg_type == "mirror_bind":
+        expected = MIRROR_BIND_FIELDS
+    elif msg_type == "mirror_update":
+        expected = MIRROR_UPDATE_FIELDS
+    elif msg_type == "mirror_control":
+        expected = MIRROR_CONTROL_FIELDS
+    elif msg_type == "browser_mirror_start":
+        expected = BROWSER_MIRROR_START_FIELDS
+    elif msg_type == "browser_mirror_control":
+        expected = BROWSER_MIRROR_CONTROL_FIELDS
     else:
         raise ProtocolValidationError("unknown_type", "Unknown or unsupported message type")
 
@@ -238,6 +333,41 @@ def validate_message(raw: Any) -> dict[str, Any]:
         validated_tabs = [_validate_tab(t) for t in tabs]
         return {**raw, "tabs": validated_tabs}
 
+    elif msg_type == "mirror_start":
+        _require_str(raw, "target_instance_id", MAX_ID_LENGTH)
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        return {**raw, "tab": _validate_tab(raw.get("tab"))}
+
+    elif msg_type == "mirror_bind":
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        _require_str(raw, "target_tab_instance_id", MAX_ID_LENGTH)
+
+    elif msg_type == "mirror_update":
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        seq = raw.get("sequence")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+            raise ProtocolValidationError("invalid_sequence", "mirror sequence must be positive")
+        force = raw.get("force")
+        if not isinstance(force, bool):
+            raise ProtocolValidationError("invalid_force", "force must be a boolean")
+        return {**raw, "tab": _validate_tab(raw.get("tab"))}
+
+    elif msg_type == "mirror_control":
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        action = _require_str(raw, "action", 32)
+        if action not in ALLOWED_MIRROR_ACTIONS:
+            raise ProtocolValidationError("invalid_mirror_action", "Unsupported mirror action")
+
+    elif msg_type == "browser_mirror_start":
+        _require_str(raw, "target_instance_id", MAX_ID_LENGTH)
+        _require_str(raw, "rule_id", MAX_ID_LENGTH)
+
+    elif msg_type == "browser_mirror_control":
+        _require_str(raw, "rule_id", MAX_ID_LENGTH)
+        action = _require_str(raw, "action", 32)
+        if action not in ALLOWED_BROWSER_MIRROR_ACTIONS:
+            raise ProtocolValidationError("invalid_mirror_action", "Unsupported browser mirror action")
+
     elif msg_type == "transfer_request":
         target = raw.get("target_instance_id")
         if not isinstance(target, str) or len(target) > MAX_ID_LENGTH:
@@ -251,5 +381,40 @@ def validate_message(raw: Any) -> dict[str, Any]:
             )
         validated_tabs = [_validate_tab(t) for t in tabs]
         return {**raw, "tabs": validated_tabs}
+
+    elif msg_type == "mirror_start":
+        _require_str(raw, "target_instance_id", MAX_ID_LENGTH)
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        return {**raw, "tab": _validate_tab(raw.get("tab"))}
+
+    elif msg_type == "mirror_bind":
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        _require_str(raw, "target_tab_instance_id", MAX_ID_LENGTH)
+
+    elif msg_type == "mirror_update":
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        seq = raw.get("sequence")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+            raise ProtocolValidationError("invalid_sequence", "mirror sequence must be positive")
+        force = raw.get("force")
+        if not isinstance(force, bool):
+            raise ProtocolValidationError("invalid_force", "force must be a boolean")
+        return {**raw, "tab": _validate_tab(raw.get("tab"))}
+
+    elif msg_type == "mirror_control":
+        _require_str(raw, "mirror_id", MAX_ID_LENGTH)
+        action = _require_str(raw, "action", 32)
+        if action not in ALLOWED_MIRROR_ACTIONS:
+            raise ProtocolValidationError("invalid_mirror_action", "Unsupported mirror action")
+
+    elif msg_type == "browser_mirror_start":
+        _require_str(raw, "target_instance_id", MAX_ID_LENGTH)
+        _require_str(raw, "rule_id", MAX_ID_LENGTH)
+
+    elif msg_type == "browser_mirror_control":
+        _require_str(raw, "rule_id", MAX_ID_LENGTH)
+        action = _require_str(raw, "action", 32)
+        if action not in ALLOWED_BROWSER_MIRROR_ACTIONS:
+            raise ProtocolValidationError("invalid_mirror_action", "Unsupported browser mirror action")
 
     return dict(raw)

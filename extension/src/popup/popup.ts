@@ -1,6 +1,8 @@
 import type {
+  BrowserMirrorInfo,
   ConnectedPeer,
   LocalBridgeStatus,
+  MirrorInfo,
   PendingDuplicateTransfer,
   RemoteTabItem,
   TabBridgeSettings,
@@ -11,6 +13,8 @@ interface ShelfDataResponse {
   remoteTabs: RemoteTabItem[];
   connectedPeers: ConnectedPeer[];
   pendingDuplicates: PendingDuplicateTransfer[];
+  mirrors: MirrorInfo[];
+  browserMirrors: BrowserMirrorInfo[];
   settings: TabBridgeSettings;
 }
 
@@ -21,30 +25,32 @@ interface LocalTabItem {
   active: boolean;
 }
 
+type PopupMode = "shelf" | "send" | "move" | "mirrors";
+
 const badgeEl = document.getElementById("conn-badge") as HTMLSpanElement;
 const pauseBtn = document.getElementById("btn-pause") as HTMLButtonElement;
 const settingsBtn = document.getElementById("btn-settings") as HTMLButtonElement;
 const targetPeerSelect = document.getElementById("target-peer") as HTMLSelectElement;
 const sendCurrentBtn = document.getElementById("btn-send-current") as HTMLButtonElement;
-const moveModeChk = document.getElementById("chk-move-mode") as HTMLInputElement;
 const dupContainer = document.getElementById("dup-container") as HTMLDivElement;
 
 const shelfModeBtn = document.getElementById("tab-shelf") as HTMLButtonElement;
 const sendModeBtn = document.getElementById("tab-send") as HTMLButtonElement;
-const shelfView = document.getElementById("view-shelf") as HTMLElement;
-const sendView = document.getElementById("view-send") as HTMLElement;
+const moveModeBtn = document.getElementById("tab-move") as HTMLButtonElement;
+const mirrorsModeBtn = document.getElementById("tab-mirrors") as HTMLButtonElement;
 
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
+const multiBar = document.getElementById("multi-bar") as HTMLDivElement;
+const selectAllChk = document.getElementById("chk-select-all") as HTMLInputElement;
+const sendSelectedBtn = document.getElementById("btn-send-selected") as HTMLButtonElement;
 const tabListEl = document.getElementById("tab-list") as HTMLDivElement;
+
 const myProfileDot = document.getElementById("my-profile-dot") as HTMLSpanElement;
 const myProfileText = document.getElementById("my-profile-text") as HTMLSpanElement;
 const editProfileBtn = document.getElementById("btn-edit-profile") as HTMLButtonElement;
 const profileEditForm = document.getElementById("profile-edit-form") as HTMLFormElement;
 const inputProfileName = document.getElementById("input-profile-name") as HTMLInputElement;
 const inputProfileColor = document.getElementById("input-profile-color") as HTMLInputElement;
-const localTabListEl = document.getElementById("local-tab-list") as HTMLUListElement;
-const selectAllChk = document.getElementById("chk-select-all") as HTMLInputElement;
-const sendSelectedBtn = document.getElementById("btn-send-selected") as HTMLButtonElement;
 
 const noticeEl = document.getElementById("notice") as HTMLDivElement;
 const errorEl = document.getElementById("error") as HTMLDivElement;
@@ -53,6 +59,7 @@ const refreshBtn = document.getElementById("btn-refresh") as HTMLButtonElement;
 
 let currentData: ShelfDataResponse | null = null;
 let localTabs: LocalTabItem[] = [];
+let currentMode: PopupMode = "shelf";
 const selectedTabIds = new Set<number>();
 
 function setNotice(text: string): void {
@@ -62,6 +69,15 @@ function setNotice(text: string): void {
       if (noticeEl.textContent === text) noticeEl.textContent = "";
     }, 2500);
   }
+}
+
+function getMyProfileInfo(): { instanceId: string; label: string; family: string; color: string } {
+  const family = currentData?.status?.browserFamily ?? "chrome";
+  const instanceId = currentData?.status?.browserInstanceId ?? "0000";
+  const label = currentData?.settings.profileLabel || `${family}-default`;
+  const color =
+    currentData?.settings.profileColor || (family === "brave" ? "#ea580c" : "#2563eb");
+  return { instanceId, label, family, color };
 }
 
 function renderStatus(status: LocalBridgeStatus | null, settings: TabBridgeSettings): void {
@@ -91,15 +107,12 @@ function renderStatus(status: LocalBridgeStatus | null, settings: TabBridgeSetti
     `${status.connectedInstances} browser(s) · Local: ${status.localEligibleTabCount} · Remote: ${status.remoteTabCount}`;
   errorEl.textContent = status.lastError ?? "";
 
-  const family = status.browserFamily;
-  const label = settings.profileLabel || `${family}-default`;
-  const sig = status.browserInstanceId.slice(0, 4);
-  const color = settings.profileColor || (family === "brave" ? "#ea580c" : "#2563eb");
-  myProfileDot.style.backgroundColor = color;
-  myProfileText.textContent = `This profile: ${label} · #${sig}`;
+  const my = getMyProfileInfo();
+  myProfileDot.style.backgroundColor = my.color;
+  myProfileText.textContent = `This profile: ${my.label} · #${my.instanceId.slice(0, 4)}`;
   if (profileEditForm.classList.contains("hidden")) {
     inputProfileName.value = settings.profileLabel;
-    inputProfileColor.value = color;
+    inputProfileColor.value = my.color;
   }
 }
 
@@ -197,7 +210,51 @@ function renderPendingDuplicates(pending: PendingDuplicateTransfer[]): void {
   dupContainer.appendChild(banner);
 }
 
-function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): void {
+function createProfileBox(
+  label: string,
+  sig: string,
+  family: string,
+  color: string,
+  countText: string
+): { box: HTMLDivElement; ul: HTMLUListElement } {
+  const box = document.createElement("div");
+  box.className = "profile-box";
+  box.style.borderColor = color;
+
+  const header = document.createElement("div");
+  header.className = "profile-box-header";
+  header.style.background = `color-mix(in srgb, ${color} 14%, transparent)`;
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "profile-box-title";
+
+  const dot = document.createElement("span");
+  dot.className = "color-dot";
+  dot.style.backgroundColor = color;
+
+  const nameEl = document.createElement("span");
+  nameEl.textContent = sig ? `${label} #${sig}` : label;
+
+  const pill = document.createElement("span");
+  pill.className = `browser-pill ${family === "brave" ? "brave" : ""}`;
+  pill.textContent = family;
+
+  titleWrap.append(dot, nameEl, pill);
+
+  const countEl = document.createElement("span");
+  countEl.className = "profile-box-count";
+  countEl.textContent = countText;
+
+  header.append(titleWrap, countEl);
+
+  const ul = document.createElement("ul");
+  ul.className = "profile-box-tabs";
+
+  box.append(header, ul);
+  return { box, ul };
+}
+
+function renderShelfMode(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): void {
   const query = searchInput.value.trim().toLowerCase();
   const filtered = query
     ? remoteTabs.filter(
@@ -209,8 +266,6 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
       )
     : remoteTabs;
 
-  tabListEl.replaceChildren();
-
   if (filtered.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty";
@@ -221,16 +276,9 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
     return;
   }
 
-  // Group remote tabs by owning browser profile (source_instance_id)
   const groups = new Map<
     string,
-    {
-      instanceId: string;
-      label: string;
-      family: string;
-      color: string;
-      tabs: RemoteTabItem[];
-    }
+    { instanceId: string; label: string; family: string; color: string; tabs: RemoteTabItem[] }
   >();
   for (const tab of filtered) {
     const existing = groups.get(tab.source_instance_id);
@@ -249,38 +297,13 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
   }
 
   for (const group of groups.values()) {
-    const box = document.createElement("div");
-    box.className = "profile-box";
-    box.style.borderColor = group.color;
-
-    const header = document.createElement("div");
-    header.className = "profile-box-header";
-    header.style.background = `color-mix(in srgb, ${group.color} 14%, transparent)`;
-
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "profile-box-title";
-
-    const dot = document.createElement("span");
-    dot.className = "color-dot";
-    dot.style.backgroundColor = group.color;
-
-    const nameEl = document.createElement("span");
-    nameEl.textContent = `${group.label} #${group.instanceId.slice(0, 4)}`;
-
-    const pill = document.createElement("span");
-    pill.className = `browser-pill ${group.family === "brave" ? "brave" : ""}`;
-    pill.textContent = group.family;
-
-    titleWrap.append(dot, nameEl, pill);
-
-    const countEl = document.createElement("span");
-    countEl.className = "profile-box-count";
-    countEl.textContent = `${group.tabs.length} tab${group.tabs.length === 1 ? "" : "s"}`;
-
-    header.append(titleWrap, countEl);
-
-    const ul = document.createElement("ul");
-    ul.className = "profile-box-tabs";
+    const { box, ul } = createProfileBox(
+      group.label,
+      group.instanceId.slice(0, 4),
+      group.family,
+      group.color,
+      `${group.tabs.length} tab${group.tabs.length === 1 ? "" : "s"}`
+    );
 
     for (const tab of group.tabs) {
       const li = document.createElement("li");
@@ -342,53 +365,336 @@ function renderTabs(remoteTabs: RemoteTabItem[], settings: TabBridgeSettings): v
       ul.appendChild(li);
     }
 
-    box.append(header, ul);
     tabListEl.appendChild(box);
   }
 }
 
-function updateSendSelectedButton(): void {
-  const count = selectedTabIds.size;
-  const verb = moveModeChk.checked ? "Move" : "Send";
-  sendCurrentBtn.textContent = `${verb} Current Tab`;
-  sendSelectedBtn.textContent = `${verb} Selected (${count})`;
-  sendSelectedBtn.disabled = count === 0 || targetPeerSelect.disabled;
-}
+function renderLocalBoxMode(mode: "send" | "move" | "mirrors"): void {
+  const query = searchInput.value.trim().toLowerCase();
+  const filtered = query
+    ? localTabs.filter(
+        (t) =>
+          t.title.toLowerCase().includes(query) ||
+          t.hostname.toLowerCase().includes(query)
+      )
+    : localTabs;
 
-function renderLocalTabs(): void {
-  localTabListEl.replaceChildren();
-  if (localTabs.length === 0) {
-    const empty = document.createElement("li");
+  // In Mirrors mode, show Whole-Browser Mirror card + Active Mirrors card first
+  if (mode === "mirrors") {
+    const my = getMyProfileInfo();
+    const browserMirrors = currentData?.browserMirrors ?? [];
+    const { box: bmBox, ul: bmUl } = createProfileBox(
+      "Whole-Browser Mirror",
+      "",
+      my.family,
+      "#0d9488",
+      `${browserMirrors.length} rule${browserMirrors.length === 1 ? "" : "s"}`
+    );
+    const bmStartLi = document.createElement("li");
+    bmStartLi.className = "tab-item";
+    const bmInfo = document.createElement("div");
+    bmInfo.className = "tab-info";
+    const bmTitle = document.createElement("div");
+    bmTitle.className = "tab-title";
+    bmTitle.textContent = "Mirror all eligible tabs in this browser";
+    const bmMeta = document.createElement("div");
+    bmMeta.className = "tab-meta";
+    bmMeta.textContent = "New and existing tabs auto-mirror to destination";
+    bmInfo.append(bmTitle, bmMeta);
+    const bmBtn = document.createElement("button");
+    bmBtn.type = "button";
+    bmBtn.className = "primary";
+    const alreadyActiveForTarget = browserMirrors.some(
+      (bm) => bm.source_instance_id === my.instanceId && bm.target_instance_id === targetPeerSelect.value
+    );
+    bmBtn.textContent = alreadyActiveForTarget ? "Active" : "Start";
+    bmBtn.disabled = targetPeerSelect.disabled || alreadyActiveForTarget;
+    bmBtn.addEventListener("click", () => {
+      void chrome.runtime
+        .sendMessage({
+          action: "browser_mirror_start",
+          targetInstanceId: targetPeerSelect.value,
+        })
+        .then((res: { ok: boolean; error?: string }) => {
+          if (res?.ok) {
+            setNotice("Whole-browser mirror started");
+            setTimeout(() => void loadShelf(), 150);
+          } else {
+            errorEl.textContent = res?.error ?? "Failed to start";
+          }
+        });
+    });
+    bmStartLi.append(bmInfo, bmBtn);
+    bmUl.appendChild(bmStartLi);
+
+    for (const bm of browserMirrors) {
+      const li = document.createElement("li");
+      li.className = "mirror-card";
+      const info = document.createElement("div");
+      info.className = "tab-info";
+      const isSource = bm.source_instance_id === my.instanceId;
+      const tEl = document.createElement("div");
+      tEl.className = "tab-title";
+      const arrow = bm.is_two_way ? "⇄" : isSource ? "→" : "←";
+      const peerLabel = isSource ? bm.target_profile_label : bm.source_profile_label;
+      tEl.textContent = `${arrow} ${peerLabel} (All Tabs)`;
+      const mEl = document.createElement("div");
+      mEl.className = "tab-meta";
+      mEl.textContent = bm.is_paused ? "Paused · applies to all tabs" : "Active · applies to all tabs";
+      info.append(tEl, mEl);
+
+      const acts = document.createElement("div");
+      acts.className = "mirror-controls";
+      const pBtn = document.createElement("button");
+      pBtn.type = "button";
+      pBtn.textContent = bm.is_paused ? "Resume" : "Pause";
+      pBtn.addEventListener("click", () => {
+        void chrome.runtime
+          .sendMessage({
+            action: "browser_mirror_control",
+            ruleId: bm.rule_id,
+            controlAction: bm.is_paused ? "resume" : "pause",
+          })
+          .then(() => setTimeout(() => void loadShelf(), 120));
+      });
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.textContent = "Stop";
+      stopBtn.addEventListener("click", () => {
+        void chrome.runtime
+          .sendMessage({
+            action: "browser_mirror_control",
+            ruleId: bm.rule_id,
+            controlAction: "unpair",
+          })
+          .then(() => setTimeout(() => void loadShelf(), 120));
+      });
+      const twoWayBtn = document.createElement("button");
+      twoWayBtn.type = "button";
+      twoWayBtn.textContent = bm.is_two_way ? "2-Way: On" : "2-Way: Off";
+      if (bm.is_two_way) twoWayBtn.className = "chip-on";
+      twoWayBtn.addEventListener("click", () => {
+        void chrome.runtime
+          .sendMessage({
+            action: "browser_mirror_control",
+            ruleId: bm.rule_id,
+            controlAction: "toggle_two_way",
+          })
+          .then(() => setTimeout(() => void loadShelf(), 120));
+      });
+      const autoFocusBtn = document.createElement("button");
+      autoFocusBtn.type = "button";
+      autoFocusBtn.textContent = bm.focus_on_update ? "Auto-Focus: On" : "Auto-Focus: Off";
+      if (bm.focus_on_update) autoFocusBtn.className = "chip-on";
+      autoFocusBtn.addEventListener("click", () => {
+        void chrome.runtime
+          .sendMessage({
+            action: "browser_mirror_control",
+            ruleId: bm.rule_id,
+            controlAction: "toggle_focus",
+          })
+          .then(() => setTimeout(() => void loadShelf(), 120));
+      });
+      const syncCloseBtn = document.createElement("button");
+      syncCloseBtn.type = "button";
+      syncCloseBtn.textContent = bm.sync_close ? "Sync Close: On" : "Sync Close: Off";
+      if (bm.sync_close) syncCloseBtn.className = "chip-on";
+      syncCloseBtn.addEventListener("click", () => {
+        void chrome.runtime
+          .sendMessage({
+            action: "browser_mirror_control",
+            ruleId: bm.rule_id,
+            controlAction: "toggle_sync_close",
+          })
+          .then(() => setTimeout(() => void loadShelf(), 120));
+      });
+      acts.append(pBtn, stopBtn, twoWayBtn, autoFocusBtn, syncCloseBtn);
+      li.append(info, acts);
+      bmUl.appendChild(li);
+    }
+    tabListEl.appendChild(bmBox);
+
+    const mirrors = currentData?.mirrors ?? [];
+    if (mirrors.length > 0) {
+      const my = getMyProfileInfo();
+      const { box, ul } = createProfileBox(
+        "Active Mirrors",
+        "",
+        my.family,
+        "#7c3aed",
+        `${mirrors.length} active`
+      );
+      for (const m of mirrors) {
+        const li = document.createElement("li");
+        li.className = "mirror-card";
+
+        const info = document.createElement("div");
+        info.className = "tab-info";
+
+        const isSource = m.source_instance_id === my.instanceId;
+        const titleEl = document.createElement("div");
+        titleEl.className = "tab-title";
+        titleEl.textContent = m.last_title || m.last_hostname;
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "tab-meta";
+        const statusLabel = m.is_paused ? "Paused" : "Active";
+        const arrow = m.is_two_way ? "⇄" : isSource ? "→" : "←";
+        const peerLabel = isSource ? m.target_profile_label : m.source_profile_label;
+        metaEl.textContent = `${statusLabel} · ${arrow} ${peerLabel} (${m.last_hostname})`;
+
+        info.append(titleEl, metaEl);
+
+        const actions = document.createElement("div");
+        actions.className = "mirror-controls";
+
+        const syncBtn = document.createElement("button");
+        syncBtn.type = "button";
+        syncBtn.textContent = "Sync Now";
+        syncBtn.addEventListener("click", () => {
+          void chrome.runtime
+            .sendMessage({ action: "mirror_sync_now", mirrorId: m.mirror_id })
+            .then((res: { ok: boolean; error?: string }) => {
+              if (res?.ok) setNotice("Synced mirror");
+              else errorEl.textContent = res?.error ?? "Sync failed";
+            });
+        });
+
+        const focusBtn = document.createElement("button");
+        focusBtn.type = "button";
+        focusBtn.textContent = "Focus";
+        focusBtn.addEventListener("click", () => {
+          void chrome.runtime
+            .sendMessage({ action: "mirror_focus_tab", mirrorId: m.mirror_id })
+            .then((res: { ok: boolean; error?: string }) => {
+              if (!res?.ok) errorEl.textContent = res?.error ?? "Tab not open here";
+            });
+        });
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.textContent = m.is_paused ? "Resume" : "Pause";
+        toggleBtn.addEventListener("click", () => {
+          void chrome.runtime
+            .sendMessage({
+              action: "mirror_control",
+              mirrorId: m.mirror_id,
+              controlAction: m.is_paused ? "resume" : "pause",
+            })
+            .then(() => setTimeout(() => void loadShelf(), 120));
+        });
+
+        const unpairBtn = document.createElement("button");
+        unpairBtn.type = "button";
+        unpairBtn.textContent = "Unpair";
+        unpairBtn.addEventListener("click", () => {
+          void chrome.runtime
+            .sendMessage({
+              action: "mirror_control",
+              mirrorId: m.mirror_id,
+              controlAction: "unpair",
+            })
+            .then(() => setTimeout(() => void loadShelf(), 120));
+        });
+
+        const twoWayBtn = document.createElement("button");
+        twoWayBtn.type = "button";
+        twoWayBtn.textContent = m.is_two_way ? "2-Way: On" : "2-Way: Off";
+        if (m.is_two_way) twoWayBtn.className = "chip-on";
+        twoWayBtn.addEventListener("click", () => {
+          void chrome.runtime
+            .sendMessage({
+              action: "mirror_control",
+              mirrorId: m.mirror_id,
+              controlAction: "toggle_two_way",
+            })
+            .then(() => setTimeout(() => void loadShelf(), 120));
+        });
+
+        const autoFocusBtn = document.createElement("button");
+        autoFocusBtn.type = "button";
+        autoFocusBtn.textContent = m.focus_on_update ? "Auto-Focus: On" : "Auto-Focus: Off";
+        if (m.focus_on_update) autoFocusBtn.className = "chip-on";
+        autoFocusBtn.addEventListener("click", () => {
+          void chrome.runtime
+            .sendMessage({
+              action: "mirror_control",
+              mirrorId: m.mirror_id,
+              controlAction: "toggle_focus",
+            })
+            .then(() => setTimeout(() => void loadShelf(), 120));
+        });
+
+        const syncCloseBtn = document.createElement("button");
+        syncCloseBtn.type = "button";
+        syncCloseBtn.textContent = m.sync_close ? "Sync Close: On" : "Sync Close: Off";
+        if (m.sync_close) syncCloseBtn.className = "chip-on";
+        syncCloseBtn.addEventListener("click", () => {
+          void chrome.runtime
+            .sendMessage({
+              action: "mirror_control",
+              mirrorId: m.mirror_id,
+              controlAction: "toggle_sync_close",
+            })
+            .then(() => setTimeout(() => void loadShelf(), 120));
+        });
+
+        actions.append(
+          syncBtn,
+          focusBtn,
+          toggleBtn,
+          unpairBtn,
+          twoWayBtn,
+          autoFocusBtn,
+          syncCloseBtn
+        );
+        li.append(info, actions);
+        ul.appendChild(li);
+      }
+      tabListEl.appendChild(box);
+    }
+  }
+
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = "No eligible tabs in this window.";
-    localTabListEl.appendChild(empty);
-    updateSendSelectedButton();
+    empty.textContent = query
+      ? "No local tabs match your filter."
+      : "No eligible tabs in this window.";
+    tabListEl.appendChild(empty);
     return;
   }
 
-  for (const tab of localTabs) {
+  const my = getMyProfileInfo();
+  const { box, ul } = createProfileBox(
+    my.label,
+    my.instanceId.slice(0, 4),
+    my.family,
+    my.color,
+    `${filtered.length} tab${filtered.length === 1 ? "" : "s"}`
+  );
+
+  const verb = mode === "move" ? "Move" : mode === "mirrors" ? "Mirror" : "Send";
+
+  for (const tab of filtered) {
     const li = document.createElement("li");
     li.className = "tab-item";
 
-    const label = document.createElement("label");
-    label.style.display = "flex";
-    label.style.alignItems = "center";
-    label.style.gap = "8px";
-    label.style.width = "100%";
-    label.style.cursor = "pointer";
-
-    const chk = document.createElement("input");
-    chk.type = "checkbox";
-    chk.checked = selectedTabIds.has(tab.id);
-    chk.addEventListener("change", () => {
-      if (chk.checked) {
-        selectedTabIds.add(tab.id);
-      } else {
-        selectedTabIds.delete(tab.id);
-      }
-      selectAllChk.checked = selectedTabIds.size === localTabs.length && localTabs.length > 0;
-      updateSendSelectedButton();
-    });
+    if (mode === "send" || mode === "move") {
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = selectedTabIds.has(tab.id);
+      chk.addEventListener("change", () => {
+        if (chk.checked) {
+          selectedTabIds.add(tab.id);
+        } else {
+          selectedTabIds.delete(tab.id);
+        }
+        selectAllChk.checked = selectedTabIds.size === localTabs.length && localTabs.length > 0;
+        updateActionButtons();
+      });
+      li.appendChild(chk);
+    }
 
     const info = document.createElement("div");
     info.className = "tab-info";
@@ -400,13 +706,83 @@ function renderLocalTabs(): void {
     const metaEl = document.createElement("div");
     metaEl.className = "tab-meta";
     metaEl.textContent = tab.hostname;
-
     info.append(titleEl, metaEl);
-    label.append(chk, info);
-    li.appendChild(label);
-    localTabListEl.appendChild(li);
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+
+    const actionBtn = document.createElement("button");
+    actionBtn.type = "button";
+    actionBtn.textContent = verb;
+    actionBtn.disabled = targetPeerSelect.disabled;
+    actionBtn.addEventListener("click", () => {
+      if (mode === "mirrors") {
+        void chrome.runtime
+          .sendMessage({
+            action: "mirror_tab",
+            tabId: tab.id,
+            targetInstanceId: targetPeerSelect.value,
+          })
+          .then((res: { ok: boolean; error?: string }) => {
+            if (res?.ok) {
+              setNotice("Mirror started");
+              setTimeout(() => void loadShelf(), 150);
+            } else {
+              errorEl.textContent = res?.error ?? "Mirror failed";
+            }
+          });
+      } else {
+        const isMove = mode === "move";
+        void chrome.runtime
+          .sendMessage({
+            action: "send_tabs",
+            tabIds: [tab.id],
+            targetInstanceId: targetPeerSelect.value,
+            move: isMove,
+          })
+          .then((res: { ok: boolean; error?: string }) => {
+            if (res?.ok) {
+              setNotice(isMove ? "Moved tab" : "Sent tab");
+              setTimeout(() => void loadLocalTabs(), 150);
+            } else {
+              errorEl.textContent = res?.error ?? "Transfer failed";
+            }
+          });
+      }
+    });
+
+    actions.appendChild(actionBtn);
+    li.append(info, actions);
+    ul.appendChild(li);
   }
-  updateSendSelectedButton();
+
+  tabListEl.appendChild(box);
+}
+
+function updateActionButtons(): void {
+  const count = selectedTabIds.size;
+  if (currentMode === "move") {
+    sendCurrentBtn.textContent = "Move Current Tab";
+    sendSelectedBtn.textContent = `Move Selected (${count})`;
+  } else if (currentMode === "mirrors") {
+    sendCurrentBtn.textContent = "Mirror Current Tab";
+  } else {
+    sendCurrentBtn.textContent = "Send Current Tab";
+    sendSelectedBtn.textContent = `Send Selected (${count})`;
+  }
+  sendSelectedBtn.disabled = count === 0 || targetPeerSelect.disabled;
+  multiBar.classList.toggle("hidden", currentMode !== "send" && currentMode !== "move");
+}
+
+function renderActiveView(): void {
+  if (!currentData) return;
+  updateActionButtons();
+  tabListEl.replaceChildren();
+  if (currentMode === "shelf") {
+    renderShelfMode(currentData.remoteTabs, currentData.settings);
+  } else {
+    renderLocalBoxMode(currentMode);
+  }
 }
 
 function renderAll(data: ShelfDataResponse): void {
@@ -414,8 +790,7 @@ function renderAll(data: ShelfDataResponse): void {
   renderStatus(data.status, data.settings);
   renderPeers(data.connectedPeers);
   renderPendingDuplicates(data.pendingDuplicates);
-  renderTabs(data.remoteTabs, data.settings);
-  updateSendSelectedButton();
+  renderActiveView();
 }
 
 async function loadShelf(): Promise<void> {
@@ -430,23 +805,27 @@ async function loadLocalTabs(): Promise<void> {
     tabs: LocalTabItem[];
   };
   localTabs = res.tabs ?? [];
-  renderLocalTabs();
+  renderActiveView();
 }
 
-shelfModeBtn.addEventListener("click", () => {
-  shelfModeBtn.classList.add("active");
-  sendModeBtn.classList.remove("active");
-  shelfView.classList.remove("hidden");
-  sendView.classList.add("hidden");
-});
+function setMode(mode: PopupMode): void {
+  currentMode = mode;
+  shelfModeBtn.classList.toggle("active", mode === "shelf");
+  sendModeBtn.classList.toggle("active", mode === "send");
+  moveModeBtn.classList.toggle("active", mode === "move");
+  mirrorsModeBtn.classList.toggle("active", mode === "mirrors");
 
-sendModeBtn.addEventListener("click", () => {
-  sendModeBtn.classList.add("active");
-  shelfModeBtn.classList.remove("active");
-  sendView.classList.remove("hidden");
-  shelfView.classList.add("hidden");
-  void loadLocalTabs();
-});
+  if (mode === "shelf") {
+    renderActiveView();
+  } else {
+    void loadLocalTabs();
+  }
+}
+
+shelfModeBtn.addEventListener("click", () => setMode("shelf"));
+sendModeBtn.addEventListener("click", () => setMode("send"));
+moveModeBtn.addEventListener("click", () => setMode("move"));
+mirrorsModeBtn.addEventListener("click", () => setMode("mirrors"));
 
 selectAllChk.addEventListener("change", () => {
   selectedTabIds.clear();
@@ -455,15 +834,28 @@ selectAllChk.addEventListener("change", () => {
       selectedTabIds.add(tab.id);
     }
   }
-  renderLocalTabs();
-});
-
-moveModeChk.addEventListener("change", () => {
-  updateSendSelectedButton();
+  renderActiveView();
 });
 
 sendCurrentBtn.addEventListener("click", () => {
-  const move = moveModeChk.checked;
+  if (currentMode === "mirrors") {
+    void chrome.runtime
+      .sendMessage({
+        action: "mirror_current_tab",
+        targetInstanceId: targetPeerSelect.value,
+      })
+      .then((res: { ok: boolean; error?: string }) => {
+        if (res?.ok) {
+          setNotice("Mirror started");
+          setTimeout(() => void loadShelf(), 150);
+        } else {
+          errorEl.textContent = res?.error ?? "Mirror failed";
+        }
+      });
+    return;
+  }
+
+  const move = currentMode === "move";
   void chrome.runtime
     .sendMessage({
       action: "send_current_tab",
@@ -473,6 +865,7 @@ sendCurrentBtn.addEventListener("click", () => {
     .then((res: { ok: boolean; error?: string }) => {
       if (res?.ok) {
         setNotice(move ? "Moved current tab" : "Sent current tab");
+        if (move) setTimeout(() => void loadLocalTabs(), 150);
       } else {
         errorEl.textContent = res?.error ?? "Transfer failed";
       }
@@ -481,7 +874,7 @@ sendCurrentBtn.addEventListener("click", () => {
 
 sendSelectedBtn.addEventListener("click", () => {
   const ids = Array.from(selectedTabIds);
-  const move = moveModeChk.checked;
+  const move = currentMode === "move";
   void chrome.runtime
     .sendMessage({
       action: "send_tabs",
@@ -493,8 +886,8 @@ sendSelectedBtn.addEventListener("click", () => {
       if (res?.ok) {
         selectedTabIds.clear();
         selectAllChk.checked = false;
-        renderLocalTabs();
         setNotice(`${move ? "Moved" : "Sent"} ${res.count ?? ids.length} tab(s)`);
+        setTimeout(() => void loadLocalTabs(), 150);
       } else {
         errorEl.textContent = res?.error ?? "Transfer failed";
       }
@@ -521,9 +914,7 @@ profileEditForm.addEventListener("submit", (event) => {
 });
 
 searchInput.addEventListener("input", () => {
-  if (currentData) {
-    renderTabs(currentData.remoteTabs, currentData.settings);
-  }
+  renderActiveView();
 });
 
 pauseBtn.addEventListener("click", () => {
@@ -541,7 +932,10 @@ refreshBtn.addEventListener("click", () => {
   void chrome.runtime
     .sendMessage({ action: "snapshot" })
     .then(() => chrome.runtime.sendMessage({ action: "refresh_remote" }))
-    .then(() => setTimeout(() => void loadShelf(), 120));
+    .then(() => {
+      if (currentMode !== "shelf") void loadLocalTabs();
+      setTimeout(() => void loadShelf(), 120);
+    });
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -551,6 +945,8 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
       changes["tabbridge_remote_tabs"] ||
       changes["tabbridge_connected_peers"] ||
       changes["tabbridge_pending_duplicates"] ||
+      changes["tabbridge_mirrors"] ||
+      changes["tabbridge_browser_mirrors"] ||
       changes["tabbridge_settings"])
   ) {
     void loadShelf();

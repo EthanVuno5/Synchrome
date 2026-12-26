@@ -246,6 +246,30 @@ class TabBridgeBroker:
             self._handle_transfer(session, msg)
             return
 
+        elif msg_type == "mirror_start":
+            self._handle_mirror_start(session, msg)
+            return
+
+        elif msg_type == "mirror_bind":
+            self._handle_mirror_bind(session, msg)
+            return
+
+        elif msg_type == "mirror_update":
+            self._handle_mirror_update(session, msg)
+            return
+
+        elif msg_type == "mirror_control":
+            self._handle_mirror_control(session, msg)
+            return
+
+        elif msg_type == "browser_mirror_start":
+            self._handle_browser_mirror_start(session, msg)
+            return
+
+        elif msg_type == "browser_mirror_control":
+            self._handle_browser_mirror_control(session, msg)
+            return
+
         elif msg_type == "snapshot":
             applied = self.store.reconcile_snapshot(
                 event_id=msg["event_id"],
@@ -387,6 +411,477 @@ class TabBridgeBroker:
             },
         )
 
+    def _find_peer(self, target_instance_id: str, exclude_instance_id: str) -> ClientSession | None:
+        for client in self.clients.values():
+            if not client.authenticated or not client.instance_id or client.instance_id == exclude_instance_id:
+                continue
+            if not target_instance_id or client.instance_id == target_instance_id:
+                return client
+        return None
+
+    def _send_mirror_state(self, peer: ClientSession, event_id: str) -> None:
+        if not peer.instance_id:
+            return
+        mirrors = self.store.get_mirrors_for_instance(peer.instance_id)
+        browser_mirrors = self.store.get_browser_mirrors_for_instance(peer.instance_id)
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "mirror_state",
+                "event_id": event_id,
+                "mirrors": mirrors,
+                "browser_mirrors": browser_mirrors,
+            },
+        )
+
+    def _notify_mirror_peers(self, instance_ids: tuple[str, ...], event_id: str) -> None:
+        for client in list(self.clients.values()):
+            if client.authenticated and client.instance_id in instance_ids:
+                self._send_mirror_state(client, event_id)
+
+    def _handle_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        target_id = msg["target_instance_id"]
+        target_peer = self._find_peer(target_id, instance_id)
+        if target_peer is None or not target_peer.instance_id:
+            self._safe_send(
+                session.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": "no_target_browser",
+                    "message": "Destination browser for mirror is not connected",
+                },
+            )
+            return
+
+        tab = msg["tab"]
+        created = self.store.create_mirror(
+            event_id=msg["event_id"],
+            mirror_id=msg["mirror_id"],
+            source_instance_id=instance_id,
+            source_tab_instance_id=tab["tab_instance_id"],
+            target_instance_id=target_peer.instance_id,
+            url=tab["url"],
+            hostname=tab["hostname"],
+            title=tab["title"],
+        )
+        if created:
+            bm_rules = self.store.get_browser_mirrors_for_instance(instance_id)
+            focus_on_open = any(
+                b["focus_on_update"]
+                and b["source_instance_id"] == instance_id
+                and b["target_instance_id"] == target_peer.instance_id
+                for b in bm_rules
+            )
+            self._safe_send(
+                target_peer.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "mirror_deliver",
+                    "event_id": msg["event_id"],
+                    "causation_id": msg["event_id"],
+                    "mirror_id": msg["mirror_id"],
+                    "mode": "open",
+                    "focus_on_update": focus_on_open,
+                    "source_instance_id": instance_id,
+                    "target_tab_instance_id": None,
+                    "url": tab["url"],
+                    "title": tab["title"],
+                },
+            )
+            self._notify_mirror_peers((instance_id, target_peer.instance_id), msg["event_id"])
+
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        target_peer = self._find_peer(msg["target_instance_id"], instance_id)
+        if target_peer is None or not target_peer.instance_id:
+            self._safe_send(
+                session.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": "no_target_browser",
+                    "message": "Destination browser for whole-browser mirror is not connected",
+                },
+            )
+            return
+
+        created = self.store.upsert_browser_mirror(
+            event_id=msg["event_id"],
+            rule_id=msg["rule_id"],
+            source_instance_id=instance_id,
+            target_instance_id=target_peer.instance_id,
+        )
+        if created:
+            self._notify_mirror_peers((instance_id, target_peer.instance_id), msg["event_id"])
+
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        controlled = self.store.control_browser_mirror(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            rule_id=msg["rule_id"],
+            action=msg["action"],
+        )
+        if controlled:
+            self._notify_mirror_peers(
+                (controlled["source_instance_id"], controlled["target_instance_id"]),
+                msg["event_id"],
+            )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_mirror_bind(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        self.store.bind_mirror_target(
+            mirror_id=msg["mirror_id"],
+            target_instance_id=instance_id,
+            target_tab_instance_id=msg["target_tab_instance_id"],
+        )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        target_peer = self._find_peer(msg["target_instance_id"], instance_id)
+        if target_peer is None or not target_peer.instance_id:
+            self._safe_send(
+                session.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": "no_target_browser",
+                    "message": "Destination browser for whole-browser mirror is not connected",
+                },
+            )
+            return
+
+        created = self.store.upsert_browser_mirror(
+            event_id=msg["event_id"],
+            rule_id=msg["rule_id"],
+            source_instance_id=instance_id,
+            target_instance_id=target_peer.instance_id,
+        )
+        if created:
+            self._notify_mirror_peers((instance_id, target_peer.instance_id), msg["event_id"])
+
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        controlled = self.store.control_browser_mirror(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            rule_id=msg["rule_id"],
+            action=msg["action"],
+        )
+        if controlled:
+            self._notify_mirror_peers(
+                (controlled["source_instance_id"], controlled["target_instance_id"]),
+                msg["event_id"],
+            )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_mirror_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        tab = msg["tab"]
+        updated = self.store.apply_mirror_update(
+            event_id=msg["event_id"],
+            mirror_id=msg["mirror_id"],
+            actor_instance_id=instance_id,
+            sequence=msg["sequence"],
+            url=tab["url"],
+            hostname=tab["hostname"],
+            title=tab["title"],
+            force=msg["force"],
+        )
+        if updated:
+            target_peer = self._find_peer(updated["target_instance_id"], instance_id)
+            if target_peer is not None:
+                self._safe_send(
+                    target_peer.sock,
+                    {
+                        "protocol_version": PROTOCOL_VERSION,
+                        "type": "mirror_deliver",
+                        "event_id": msg["event_id"],
+                        "causation_id": msg["event_id"],
+                        "mirror_id": updated["mirror_id"],
+                        "mode": "update",
+                        "focus_on_update": updated["focus_on_update"],
+                        "source_instance_id": instance_id,
+                        "target_tab_instance_id": updated["target_tab_instance_id"],
+                        "url": updated["url"],
+                        "title": updated["title"],
+                    },
+                )
+            self._notify_mirror_peers((instance_id, updated["target_instance_id"]), msg["event_id"])
+
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        target_peer = self._find_peer(msg["target_instance_id"], instance_id)
+        if target_peer is None or not target_peer.instance_id:
+            self._safe_send(
+                session.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": "no_target_browser",
+                    "message": "Destination browser for whole-browser mirror is not connected",
+                },
+            )
+            return
+
+        created = self.store.upsert_browser_mirror(
+            event_id=msg["event_id"],
+            rule_id=msg["rule_id"],
+            source_instance_id=instance_id,
+            target_instance_id=target_peer.instance_id,
+        )
+        if created:
+            self._notify_mirror_peers((instance_id, target_peer.instance_id), msg["event_id"])
+
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        controlled = self.store.control_browser_mirror(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            rule_id=msg["rule_id"],
+            action=msg["action"],
+        )
+        if controlled:
+            self._notify_mirror_peers(
+                (controlled["source_instance_id"], controlled["target_instance_id"]),
+                msg["event_id"],
+            )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        controlled = self.store.control_mirror(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            mirror_id=msg["mirror_id"],
+            action=msg["action"],
+        )
+        if controlled:
+            if msg["action"] == "tab_closed" and controlled["sync_close"]:
+                other_peer = self._find_peer(controlled["other_instance_id"], instance_id)
+                if other_peer is not None:
+                    self._safe_send(
+                        other_peer.sock,
+                        {
+                            "protocol_version": PROTOCOL_VERSION,
+                            "type": "mirror_deliver",
+                            "event_id": msg["event_id"],
+                            "causation_id": msg["event_id"],
+                            "mirror_id": controlled["mirror_id"],
+                            "mode": "close",
+                            "focus_on_update": False,
+                            "source_instance_id": instance_id,
+                            "target_tab_instance_id": controlled["other_tab_instance_id"],
+                            "url": "https://tabbridge.invalid/close",
+                            "title": "",
+                        },
+                    )
+            self._notify_mirror_peers(
+                (controlled["source_instance_id"], controlled["target_instance_id"]),
+                msg["event_id"],
+            )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        target_peer = self._find_peer(msg["target_instance_id"], instance_id)
+        if target_peer is None or not target_peer.instance_id:
+            self._safe_send(
+                session.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": "no_target_browser",
+                    "message": "Destination browser for whole-browser mirror is not connected",
+                },
+            )
+            return
+
+        created = self.store.upsert_browser_mirror(
+            event_id=msg["event_id"],
+            rule_id=msg["rule_id"],
+            source_instance_id=instance_id,
+            target_instance_id=target_peer.instance_id,
+        )
+        if created:
+            self._notify_mirror_peers((instance_id, target_peer.instance_id), msg["event_id"])
+
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_browser_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        controlled = self.store.control_browser_mirror(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            rule_id=msg["rule_id"],
+            action=msg["action"],
+        )
+        if controlled:
+            self._notify_mirror_peers(
+                (controlled["source_instance_id"], controlled["target_instance_id"]),
+                msg["event_id"],
+            )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _send_remote_state(
         self, peer: ClientSession, remote_tabs: list[dict[str, Any]], event_id: str
     ) -> None:
@@ -404,6 +899,7 @@ class TabBridgeBroker:
                 "remote_tabs": remote_tabs,
             },
         )
+        self._send_mirror_state(peer, event_id)
 
     def _broadcast_remote_state(self, exclude_sock: socket.socket | None) -> None:
         for sock, peer in list(self.clients.items()):

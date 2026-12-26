@@ -327,6 +327,31 @@
         padding: 6px 8px;
         border-radius: 6px;
       }
+      .mirror-card {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 7px 8px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 6px;
+        flex-shrink: 0;
+      }
+      .mirror-controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+      .mirror-controls button {
+        font-size: 11px;
+        padding: 3px 7px;
+      }
+      .mirror-controls button.chip-on {
+        background: #ede9fe;
+        border-color: #8b5cf6;
+        color: #5b21b6;
+        font-weight: 500;
+      }
     </style>
   </head>
   <body>
@@ -360,41 +385,34 @@
       <button id="btn-send-current" class="primary" type="button">Send Current Tab</button>
     </div>
 
-    <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: #475569; cursor: pointer">
-      <input id="chk-move-mode" type="checkbox" />
-      <span>Move mode (close tab here after destination receives it)</span>
-    </label>
-
     <div id="dup-container" class="hidden"></div>
 
     <div class="mode-tabs">
-      <button id="tab-shelf" class="mode-tab active" type="button">Remote Shelf</button>
-      <button id="tab-send" class="mode-tab" type="button">Send Multiple</button>
+      <button id="tab-shelf" class="mode-tab active" type="button">Shelf</button>
+      <button id="tab-send" class="mode-tab" type="button">Send</button>
+      <button id="tab-move" class="mode-tab" type="button">Move</button>
+      <button id="tab-mirrors" class="mode-tab" type="button">Mirrors</button>
     </div>
 
-    <section id="view-shelf">
-      <input
-        id="search-input"
-        class="search-box"
-        type="search"
-        placeholder="Filter remote tabs by title, domain, or profile…"
-        aria-label="Filter remote tabs"
-      />
-      <div id="tab-list" class="shelf-groups"></div>
-    </section>
+    <input
+      id="search-input"
+      class="search-box"
+      type="search"
+      placeholder="Filter tabs by title, domain, or profile…"
+      aria-label="Filter tabs"
+    />
 
-    <section id="view-send" class="hidden">
-      <div class="send-controls">
-        <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
-          <input id="chk-select-all" type="checkbox" />
-          <span>Select all in window</span>
-        </label>
-        <button id="btn-send-selected" class="primary" type="button" disabled>
-          Send Selected (0)
-        </button>
-      </div>
-      <ul id="local-tab-list" class="tab-list" style="margin-top: 8px"></ul>
-    </section>
+    <div id="multi-bar" class="send-controls hidden">
+      <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+        <input id="chk-select-all" type="checkbox" />
+        <span>Select all in window</span>
+      </label>
+      <button id="btn-send-selected" class="primary" type="button" disabled>
+        Send Selected (0)
+      </button>
+    </div>
+
+    <div id="tab-list" class="shelf-groups"></div>
 
     <div id="notice" class="notice"></div>
     <div id="error" class="error"></div>

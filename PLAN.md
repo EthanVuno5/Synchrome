@@ -432,7 +432,7 @@ Acceptance:
 - The architecture accounts for separate host processes.
 - A short architecture decision record documents the chosen IPC lifecycle.
 
-### Milestone 1 — Shared Tab Shelf MVP *(Code & automated tests complete; manual browser verification pending)*
+### Milestone 1 — Shared Tab Shelf MVP *(COMPLETE — verified in Chrome & Brave)*
 
 Tasks:
 1. [x] Create the shared extension codebase and build scripts.
@@ -455,7 +455,7 @@ Acceptance:
 - No remote server or third-party request occurs.
 - No continuous polling loop is present.
 
-### Milestone 2 — Selected-tab transfer and usability *(Code & automated tests complete; manual browser verification pending)*
+### Milestone 2 — Selected-tab transfer and usability *(COMPLETE — verified in Chrome & Brave)*
 
 Tasks:
 1. [x] Add send-current-tab action.
@@ -471,16 +471,16 @@ Acceptance:
 - Failure states are visible and recoverable.
 - Source tabs remain open.
 
-### Milestone 3 — Opt-in mirroring
+### Milestone 3 — Opt-in mirroring *(COMPLETE — verified in Chrome & Brave)*
 
 Only begin after Milestone 1 and 2 are stable.
 
 Tasks:
-1. Specify exact mirror semantics in a decision record.
-2. Implement one-way selected-tab mirroring first.
-3. Add source/destination mapping and event causation IDs.
-4. Add pause/stop and explicit unpair.
-5. Add loop, duplicate, crash, and simultaneous-navigation tests.
+1. [x] Specify exact mirror semantics in a decision record (`docs/decisions/0002-opt-in-mirroring.md`).
+2. [x] Implement one-way selected-tab mirroring first.
+3. [x] Add source/destination mapping and event causation IDs.
+4. [x] Add pause/stop and explicit unpair.
+5. [x] Add loop, duplicate, crash, and simultaneous-navigation tests (`native/tests/test_mirror.py`).
 
 Acceptance:
 - Only explicitly selected tabs mirror.
