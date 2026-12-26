@@ -1,0 +1,316 @@
+"""Single-process Unix domain socket broker for TabBridge (Milestone 1)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import selectors
+import signal
+import socket
+from dataclasses import dataclass
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any
+
+from native.core.auth import (
+    get_or_create_ipc_secret,
+    get_runtime_dir,
+    get_socket_path,
+    verify_ipc_secret,
+)
+from native.core.protocol import (
+    PROTOCOL_VERSION,
+    ProtocolValidationError,
+    validate_message,
+)
+from native.ipc.framing import FramingError, read_socket_frame, write_socket_frame
+from native.storage.db import TabBridgeStore
+
+
+def _setup_logger() -> logging.Logger:
+    logger = logging.getLogger("tabbridge.broker")
+    if logger.handlers:
+        return logger
+    logger.setLevel(logging.INFO)
+    log_path = get_runtime_dir() / "broker.log"
+    handler = RotatingFileHandler(log_path, maxBytes=256 * 1024, backupCount=2)
+    os.chmod(log_path, 0o600)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    return logger
+
+
+@dataclass
+class ClientSession:
+    sock: socket.socket
+    authenticated: bool = False
+    host_pid: int = 0
+    instance_id: str | None = None
+    browser_family: str = "chrome"
+
+
+class TabBridgeBroker:
+    """Event-driven local UDS broker coordinating native-host adapters and SQLite state."""
+
+    def __init__(self, socket_path: Path | None = None, db_path: Path | None = None) -> None:
+        self.socket_path = socket_path or get_socket_path()
+        self.secret = get_or_create_ipc_secret()
+        self.logger = _setup_logger()
+        self.store = TabBridgeStore(db_path=db_path)
+        self.selector = selectors.DefaultSelector()
+        self.clients: dict[socket.socket, ClientSession] = {}
+        self.server_sock: socket.socket | None = None
+        self.running = False
+        self.broker_pid = os.getpid()
+
+    def start(self) -> None:
+        if self.socket_path.exists():
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(str(self.socket_path))
+                probe.close()
+                raise RuntimeError("Another TabBridge broker is already running")
+            except OSError:
+                probe.close()
+                self.socket_path.unlink(missing_ok=True)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.socket_path))
+        os.chmod(self.socket_path, 0o600)
+        srv.listen(16)
+        srv.setblocking(False)
+        self.server_sock = srv
+        self.selector.register(srv, selectors.EVENT_READ, data=None)
+        self.running = True
+        self.logger.info("broker_started pid=%d", self.broker_pid)
+
+    def stop(self) -> None:
+        self.running = False
+        for sock in list(self.clients.keys()):
+            self._close_client(sock, broadcast=False)
+        if self.server_sock is not None:
+            try:
+                self.selector.unregister(self.server_sock)
+            except KeyError:
+                pass
+            self.server_sock.close()
+            self.server_sock = None
+        self.selector.close()
+        self.store.close()
+        self.socket_path.unlink(missing_ok=True)
+        self.logger.info("broker_stopped pid=%d", self.broker_pid)
+
+    def run_forever(self) -> None:
+        self.start()
+        try:
+            while self.running:
+                events = self.selector.select(timeout=1.0)
+                for key, _ in events:
+                    if key.fileobj is self.server_sock:
+                        self._accept_client()
+                    else:
+                        self._handle_client_read(key.fileobj)  # type: ignore[arg-type]
+        finally:
+            self.stop()
+
+    def _accept_client(self) -> None:
+        assert self.server_sock is not None
+        conn, _ = self.server_sock.accept()
+        conn.setblocking(True)
+        self.clients[conn] = ClientSession(sock=conn)
+        self.selector.register(conn, selectors.EVENT_READ, data=conn)
+
+    def _close_client(self, sock: socket.socket, broadcast: bool = True) -> None:
+        session = self.clients.pop(sock, None)
+        try:
+            self.selector.unregister(sock)
+        except (KeyError, ValueError):
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if session and session.instance_id:
+            still_connected = any(
+                c.instance_id == session.instance_id for c in self.clients.values()
+            )
+            if not still_connected:
+                self.store.mark_instance_offline(session.instance_id)
+                self.logger.info("instance_disconnected instance=%s", session.instance_id[:8])
+                if broadcast:
+                    self._broadcast_remote_state(exclude_sock=None)
+
+    def _connected_instance_count(self) -> int:
+        return len(
+            {c.instance_id for c in self.clients.values() if c.authenticated and c.instance_id}
+        )
+
+    def _handle_client_read(self, sock: socket.socket) -> None:
+        session = self.clients.get(sock)
+        if session is None:
+            return
+        try:
+            frame = read_socket_frame(sock)
+        except FramingError as exc:
+            self.logger.warning("framing_error code=framing_error msg=%s", str(exc))
+            self._safe_send(
+                sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": "framing_error",
+                    "message": "Invalid frame",
+                },
+            )
+            self._close_client(sock)
+            return
+
+        if frame is None:
+            self._close_client(sock)
+            return
+
+        if not session.authenticated:
+            if frame.get("type") != "ipc_auth" or not verify_ipc_secret(
+                str(frame.get("token", "")), self.secret
+            ):
+                self.logger.warning("ipc_auth_failed")
+                self._close_client(sock)
+                return
+            host_pid = frame.get("host_pid")
+            session.authenticated = True
+            session.host_pid = host_pid if isinstance(host_pid, int) else 0
+            self.logger.info("ipc_auth_ok host_pid=%d", session.host_pid)
+            return
+
+        try:
+            msg = validate_message(frame)
+        except ProtocolValidationError as exc:
+            self.logger.warning("validation_error code=%s", exc.code)
+            self._safe_send(
+                sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": exc.code,
+                    "message": exc.message,
+                },
+            )
+            return
+
+        self._dispatch(session, msg)
+
+    def _dispatch(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        msg_type = msg["type"]
+        instance_id = msg["source_instance_id"]
+        session.instance_id = instance_id
+
+        if msg_type == "hello":
+            family = msg["browser_family"]
+            session.browser_family = family
+            self.store.upsert_instance(
+                browser_instance_id=instance_id,
+                browser_family=family,
+                profile_label=msg["profile_label"],
+            )
+            self.logger.info(
+                "hello instance=%s family=%s host_pid=%d",
+                instance_id[:8],
+                family,
+                session.host_pid,
+            )
+
+        elif msg_type == "snapshot":
+            applied = self.store.reconcile_snapshot(
+                event_id=msg["event_id"],
+                browser_instance_id=instance_id,
+                sequence=msg["sequence"],
+                tabs=msg["tabs"],
+            )
+            if applied:
+                self.logger.info(
+                    "snapshot instance=%s seq=%d tab_count=%d",
+                    instance_id[:8],
+                    msg["sequence"],
+                    len(msg["tabs"]),
+                )
+                self._broadcast_remote_state(exclude_sock=session.sock)
+
+        elif msg_type == "pause":
+            applied = self.store.set_paused(
+                event_id=msg["event_id"],
+                browser_instance_id=instance_id,
+                paused=msg["paused"],
+            )
+            if applied:
+                self.logger.info(
+                    "pause instance=%s paused=%s",
+                    instance_id[:8],
+                    msg["paused"],
+                )
+                self._broadcast_remote_state(exclude_sock=session.sock)
+
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        if msg_type == "get_state":
+            self._send_remote_state(session, remote_tabs, msg["event_id"])
+            return
+
+        reply_type = "pong" if msg_type == "ping" else "ack"
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": reply_type,
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+        if msg_type == "hello" and remote_tabs:
+            self._send_remote_state(session, remote_tabs, msg["event_id"])
+
+    def _send_remote_state(
+        self, peer: ClientSession, remote_tabs: list[dict[str, Any]], event_id: str
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "remote_state",
+                "event_id": event_id,
+                "host_pid": peer.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tabs": remote_tabs,
+            },
+        )
+
+    def _broadcast_remote_state(self, exclude_sock: socket.socket | None) -> None:
+        for sock, peer in list(self.clients.items()):
+            if sock is exclude_sock or not peer.authenticated or not peer.instance_id:
+                continue
+            remote_tabs = self.store.get_remote_tabs(peer.instance_id)
+            self._send_remote_state(peer, remote_tabs, f"broadcast-{self.broker_pid}")
+
+    def _safe_send(self, sock: socket.socket, payload: dict[str, Any]) -> None:
+        try:
+            write_socket_frame(sock, payload)
+        except OSError:
+            self._close_client(sock, broadcast=False)
+
+
+def main() -> int:
+    broker = TabBridgeBroker()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        broker.running = False
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    broker.run_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

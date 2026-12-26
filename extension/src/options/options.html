@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TabBridge Settings</title>
+    <style>
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        max-width: 560px;
+        margin: 24px auto;
+        padding: 0 16px;
+        color: #0f172a;
+        background: #f8fafc;
+        line-height: 1.5;
+      }
+      h1 {
+        font-size: 20px;
+        margin-bottom: 6px;
+      }
+      .notice {
+        font-size: 13px;
+        color: #475569;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 10px 12px;
+        margin-bottom: 18px;
+      }
+      form {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 16px;
+      }
+      label {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        font-size: 13px;
+        font-weight: 500;
+      }
+      label.inline {
+        flex-direction: row;
+        align-items: center;
+        gap: 8px;
+      }
+      input[type="text"],
+      textarea {
+        font-family: inherit;
+        font-size: 13px;
+        padding: 8px 10px;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+      }
+      textarea {
+        min-height: 110px;
+        resize: vertical;
+      }
+      .hint {
+        font-size: 12px;
+        font-weight: 400;
+        color: #64748b;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      button {
+        padding: 8px 16px;
+        font-size: 13px;
+        font-weight: 500;
+        border: 1px solid #0f172a;
+        border-radius: 6px;
+        background: #0f172a;
+        color: #ffffff;
+        cursor: pointer;
+      }
+      #save-status {
+        font-size: 12px;
+        color: #166534;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>TabBridge Settings</h1>
+    <div class="notice">
+      All data stays local on this Mac. Private/incognito windows, internal browser pages, and
+      sensitive authentication URLs are always excluded automatically.
+    </div>
+
+    <form id="settings-form">
+      <label class="inline">
+        <input id="opt-enabled" type="checkbox" />
+        <span>Enable tab sharing (Shared Tab Shelf)</span>
+      </label>
+
+      <label class="inline">
+        <input id="opt-full-url" type="checkbox" />
+        <span>Show full URLs in the Shared Tab Shelf (otherwise title + hostname only)</span>
+      </label>
+
+      <label>
+        <span>Profile label</span>
+        <input id="opt-profile" type="text" maxlength="64" placeholder="e.g. chrome-work" />
+        <span class="hint">Shown beside tabs in the other browser.</span>
+      </label>
+
+      <label>
+        <span>Excluded domains (one per line)</span>
+        <textarea
+          id="opt-excluded"
+          placeholder="mail.google.com&#10;bank.example.com&#10;internal.corp"
+        ></textarea>
+        <span class="hint">
+          Matching domains and their subdomains never leave this browser.
+        </span>
+      </label>
+
+      <div class="actions">
+        <button type="submit">Save Settings</button>
+        <span id="save-status"></span>
+      </div>
+    </form>
+
+    <script type="module" src="../../dist/options/options.js"></script>
+  </body>
+</html>

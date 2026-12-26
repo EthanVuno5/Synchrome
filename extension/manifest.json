@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "TabBridge (Milestone 0 Spike)",
+  "version": "0.1.0",
+  "description": "Privacy-first local-only tab continuity bridge between Chrome and Brave.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyOxQSj6fRYYmvdaQwC0eCPzakNCW0t4PgU1Y9CoNcu3u9ZPSWUd4HGjD6AWAKdZ22Ycd7WR24VopE1YqyHKfZsbErqVz1mursljAQS1T+LRSJTuNiW3c9blq3r0sNPHNzBIqRPGofoYH5YS9kZ8RpN9gokGLNEaBCdQcIG4WlZs3qrDEMZKocgHJB1d8CXFzZXrHRSHHJhByBTRb3GudtErIt0LmWMHS+peILCfxGWS5gQ/8anCkpPMTkRlm0xPdkUJZBqWXQ/jNvogDzN2wgcL1CTbL+XuJNZ3AQZFfKANd0LPzLhvRzi+jz1q1vX2H7VCj7ekK/ITQlxCABtUinQIDAQAB",
+  "permissions": [
+    "tabs",
+    "storage",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "dist/background/service_worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "src/popup/popup.html",
+    "default_title": "TabBridge"
+  },
+  "options_page": "src/options/options.html"
+}

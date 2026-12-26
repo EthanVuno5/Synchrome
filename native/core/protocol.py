@@ -1,0 +1,221 @@
+"""Strict schema validation and URL policy checks for TabBridge protocol v1."""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlparse
+
+PROTOCOL_VERSION = 1
+MAX_MESSAGE_BYTES = 256 * 1024
+MAX_TABS_PER_SNAPSHOT = 500
+MAX_ID_LENGTH = 128
+MAX_LABEL_LENGTH = 64
+MAX_HOSTNAME_LENGTH = 253
+MAX_URL_LENGTH = 2048
+MAX_TITLE_LENGTH = 256
+MAX_TIMESTAMP_LENGTH = 64
+
+ALLOWED_BROWSER_FAMILIES = frozenset({"chrome", "brave", "chromium"})
+ALLOWED_SCHEMES = frozenset({"http", "https"})
+SENSITIVE_PATH_HINTS = (
+    "/oauth",
+    "/callback",
+    "/auth/",
+    "/reset-password",
+    "/password-reset",
+    "/magic-link",
+)
+
+HELLO_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "browser_family",
+        "profile_label",
+        "created_at",
+    }
+)
+PING_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "created_at",
+    }
+)
+SNAPSHOT_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "sequence",
+        "created_at",
+        "tabs",
+    }
+)
+PAUSE_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "paused",
+        "created_at",
+    }
+)
+GET_STATE_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "created_at",
+    }
+)
+TAB_FIELDS = frozenset(
+    {
+        "tab_instance_id",
+        "window_local_id",
+        "hostname",
+        "url",
+        "title",
+        "is_pinned",
+        "last_updated_at",
+    }
+)
+
+
+class ProtocolValidationError(ValueError):
+    """Raised when an incoming message violates the TabBridge schema or limits."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _require_str(obj: dict[str, Any], key: str, max_len: int) -> str:
+    val = obj.get(key)
+    if not isinstance(val, str) or not val or len(val) > max_len:
+        raise ProtocolValidationError(
+            "invalid_field", f"Field '{key}' must be a non-empty string (<= {max_len} chars)"
+        )
+    return val
+
+
+def validate_tab_url(url: str) -> None:
+    """Defense-in-depth URL policy check on the core side."""
+    if len(url) > MAX_URL_LENGTH:
+        raise ProtocolValidationError("url_too_long", "Tab URL exceeds maximum length")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ALLOWED_SCHEMES:
+        raise ProtocolValidationError("disallowed_scheme", "Only HTTP(S) URLs are allowed")
+    if not parsed.hostname:
+        raise ProtocolValidationError("missing_hostname", "Tab URL must include a hostname")
+    if parsed.username or parsed.password:
+        raise ProtocolValidationError("embedded_credentials", "Embedded URL credentials are disallowed")
+    lower_path = parsed.path.lower()
+    if any(hint in lower_path for hint in SENSITIVE_PATH_HINTS):
+        raise ProtocolValidationError("sensitive_path", "Sensitive authentication path disallowed")
+
+
+def _validate_tab(raw_tab: Any) -> dict[str, Any]:
+    if not isinstance(raw_tab, dict):
+        raise ProtocolValidationError("invalid_tab", "Each tab entry must be an object")
+    unknown = set(raw_tab.keys()) - TAB_FIELDS
+    if unknown:
+        raise ProtocolValidationError("unknown_tab_fields", f"Unexpected tab fields: {sorted(unknown)}")
+    missing = TAB_FIELDS - set(raw_tab.keys())
+    if missing:
+        raise ProtocolValidationError("missing_tab_fields", f"Missing tab fields: {sorted(missing)}")
+
+    tab_id = _require_str(raw_tab, "tab_instance_id", MAX_ID_LENGTH)
+    hostname = _require_str(raw_tab, "hostname", MAX_HOSTNAME_LENGTH)
+    url = _require_str(raw_tab, "url", MAX_URL_LENGTH)
+    validate_tab_url(url)
+
+    title = raw_tab.get("title")
+    if not isinstance(title, str) or len(title) > MAX_TITLE_LENGTH:
+        raise ProtocolValidationError("invalid_title", "Tab title must be a string within length limit")
+
+    window_id = raw_tab.get("window_local_id")
+    if isinstance(window_id, bool) or not isinstance(window_id, int):
+        raise ProtocolValidationError("invalid_window_id", "window_local_id must be an integer")
+
+    is_pinned = raw_tab.get("is_pinned")
+    if not isinstance(is_pinned, bool):
+        raise ProtocolValidationError("invalid_is_pinned", "is_pinned must be a boolean")
+
+    last_updated_at = _require_str(raw_tab, "last_updated_at", MAX_TIMESTAMP_LENGTH)
+
+    return {
+        "tab_instance_id": tab_id,
+        "window_local_id": window_id,
+        "hostname": hostname,
+        "url": url,
+        "title": title,
+        "is_pinned": is_pinned,
+        "last_updated_at": last_updated_at,
+    }
+
+
+def validate_message(raw: Any) -> dict[str, Any]:
+    """Validate an incoming extension message against strict v1 schema."""
+    if not isinstance(raw, dict):
+        raise ProtocolValidationError("invalid_root", "Message root must be a JSON object")
+
+    version = raw.get("protocol_version")
+    if isinstance(version, bool) or version != PROTOCOL_VERSION:
+        raise ProtocolValidationError("unsupported_version", "Unsupported protocol_version")
+
+    msg_type = raw.get("type")
+    if msg_type == "hello":
+        expected = HELLO_FIELDS
+    elif msg_type == "ping":
+        expected = PING_FIELDS
+    elif msg_type == "snapshot":
+        expected = SNAPSHOT_FIELDS
+    elif msg_type == "pause":
+        expected = PAUSE_FIELDS
+    elif msg_type == "get_state":
+        expected = GET_STATE_FIELDS
+    else:
+        raise ProtocolValidationError("unknown_type", "Unknown or unsupported message type")
+
+    unknown = set(raw.keys()) - expected
+    if unknown:
+        raise ProtocolValidationError("unknown_fields", f"Unexpected fields: {sorted(unknown)}")
+    missing = expected - set(raw.keys())
+    if missing:
+        raise ProtocolValidationError("missing_fields", f"Missing fields: {sorted(missing)}")
+
+    _require_str(raw, "event_id", MAX_ID_LENGTH)
+    _require_str(raw, "source_instance_id", MAX_ID_LENGTH)
+    _require_str(raw, "created_at", MAX_TIMESTAMP_LENGTH)
+
+    if msg_type == "hello":
+        family = _require_str(raw, "browser_family", MAX_LABEL_LENGTH)
+        if family not in ALLOWED_BROWSER_FAMILIES:
+            raise ProtocolValidationError("invalid_browser_family", "Unsupported browser_family")
+        _require_str(raw, "profile_label", MAX_LABEL_LENGTH)
+
+    elif msg_type == "pause":
+        paused = raw.get("paused")
+        if not isinstance(paused, bool):
+            raise ProtocolValidationError("invalid_paused", "paused must be a boolean")
+
+    elif msg_type == "snapshot":
+        seq = raw.get("sequence")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+            raise ProtocolValidationError("invalid_sequence", "sequence must be a non-negative integer")
+        tabs = raw.get("tabs")
+        if not isinstance(tabs, list) or len(tabs) > MAX_TABS_PER_SNAPSHOT:
+            raise ProtocolValidationError("invalid_tabs", "tabs must be a bounded list")
+        validated_tabs = [_validate_tab(t) for t in tabs]
+        return {**raw, "tabs": validated_tabs}
+
+    return dict(raw)

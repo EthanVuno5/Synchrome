@@ -1,0 +1,26 @@
+# Runtime & user data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node / Extension build
+node_modules/
+extension/dist/
+extension/.tsbuildinfo
+
+# Secrets & local keys
+*.pem
+*.key
+.env
+
+# macOS
+.DS_Store
