@@ -191,6 +191,28 @@ async function updateBadge(count: number): Promise<void> {
   }
 }
 
+async function createTabSafely(options: {
+  url: string;
+  active: boolean;
+  windowId?: number;
+}): Promise<chrome.tabs.Tab | null> {
+  const normalWindows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  if (normalWindows.length === 0) {
+    const win = await chrome.windows.create({ url: options.url, focused: options.active }).catch(() => null);
+    return win?.tabs?.[0] ?? null;
+  }
+  try {
+    return await chrome.tabs.create({
+      url: options.url,
+      active: options.active,
+      ...(typeof options.windowId === "number" ? { windowId: options.windowId } : {}),
+    });
+  } catch {
+    const win = await chrome.windows.create({ url: options.url, focused: options.active }).catch(() => null);
+    return win?.tabs?.[0] ?? null;
+  }
+}
+
 async function openUrlWithPolicy(
   url: string,
   meta?: {
@@ -267,11 +289,7 @@ async function openUrlWithPolicy(
     }
   }
 
-  await chrome.tabs.create({
-    url,
-    active: true,
-    ...(typeof targetWindowId === "number" ? { windowId: targetWindowId } : {}),
-  });
+  await createTabSafely({ url, active: true, windowId: targetWindowId });
   return { ok: true };
 }
 
@@ -425,11 +443,11 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
       return;
     }
     if (msg.mode === "open") {
-      const created = await chrome.tabs.create({
+      const created = await createTabSafely({
         url: msg.url,
         active: Boolean(msg.focus_on_update),
       });
-      if (typeof created.id === "number") {
+      if (created && typeof created.id === "number") {
         if (msg.focus_on_update) {
           await chrome.windows.update(created.windowId, { focused: true }).catch(() => undefined);
         }
@@ -1563,7 +1581,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           await chrome.windows.update(message.existingWindowId, { focused: true });
         }
       } else if (resolution === "open_new" && typeof message.url === "string") {
-        await chrome.tabs.create({ url: message.url, active: true });
+        await createTabSafely({ url: message.url, active: true });
       }
       if (typeof message.pendingId === "string") {
         const stored = await chrome.storage.local.get(STORAGE_PENDING_DUPS);
