@@ -223,12 +223,13 @@ class TabBridgeBroker:
         instance_id = msg["source_instance_id"]
         session.instance_id = instance_id
 
+        is_new_instance = False
         if msg_type == "hello":
             family = msg["browser_family"]
             session.browser_family = family
             session.profile_label = msg["profile_label"]
             session.profile_color = msg["profile_color"]
-            self.store.upsert_instance(
+            is_new_instance = self.store.upsert_instance(
                 browser_instance_id=instance_id,
                 browser_family=family,
                 profile_label=msg["profile_label"],
@@ -268,6 +269,10 @@ class TabBridgeBroker:
 
         elif msg_type == "browser_mirror_control":
             self._handle_browser_mirror_control(session, msg)
+            return
+
+        elif msg_type == "settings_update":
+            self._handle_settings_update(session, msg)
             return
 
         elif msg_type == "snapshot":
@@ -318,8 +323,15 @@ class TabBridgeBroker:
                 "remote_tab_count": len(remote_tabs),
             },
         )
-        if msg_type == "hello" and remote_tabs:
-            self._send_remote_state(session, remote_tabs, msg["event_id"])
+        if msg_type == "hello":
+            pending = self.store.get_pending_shared_settings(
+                instance_id, is_new_instance=is_new_instance
+            )
+            if pending is not None:
+                self._send_shared_settings(session, msg["event_id"], pending)
+                self.store.mark_settings_synced(instance_id, pending["version"])
+            if remote_tabs:
+                self._send_remote_state(session, remote_tabs, msg["event_id"])
 
     def _connected_peers_for(self, exclude_instance_id: str) -> list[dict[str, str]]:
         seen: dict[str, dict[str, str]] = {}
@@ -507,6 +519,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         target_peer = self._find_peer(msg["target_instance_id"], instance_id)
@@ -545,6 +600,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_browser_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         controlled = self.store.control_browser_mirror(
@@ -558,6 +656,49 @@ class TabBridgeBroker:
                 (controlled["source_instance_id"], controlled["target_instance_id"]),
                 msg["event_id"],
             )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
         remote_tabs = self.store.get_remote_tabs(instance_id)
         self._safe_send(
             session.sock,
@@ -593,6 +734,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         target_peer = self._find_peer(msg["target_instance_id"], instance_id)
@@ -631,6 +815,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_browser_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         controlled = self.store.control_browser_mirror(
@@ -644,6 +871,49 @@ class TabBridgeBroker:
                 (controlled["source_instance_id"], controlled["target_instance_id"]),
                 msg["event_id"],
             )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
         remote_tabs = self.store.get_remote_tabs(instance_id)
         self._safe_send(
             session.sock,
@@ -706,6 +976,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         target_peer = self._find_peer(msg["target_instance_id"], instance_id)
@@ -730,6 +1043,49 @@ class TabBridgeBroker:
         if created:
             self._notify_mirror_peers((instance_id, target_peer.instance_id), msg["event_id"])
 
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
         remote_tabs = self.store.get_remote_tabs(instance_id)
         self._safe_send(
             session.sock,
@@ -771,6 +1127,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         controlled = self.store.control_mirror(
@@ -780,6 +1179,26 @@ class TabBridgeBroker:
             action=msg["action"],
         )
         if controlled:
+            if msg["action"] == "focus_target":
+                other_peer = self._find_peer(controlled["other_instance_id"], instance_id)
+                if other_peer is not None:
+                    self._safe_send(
+                        other_peer.sock,
+                        {
+                            "protocol_version": PROTOCOL_VERSION,
+                            "type": "mirror_deliver",
+                            "event_id": msg["event_id"],
+                            "causation_id": msg["event_id"],
+                            "mirror_id": controlled["mirror_id"],
+                            "mode": "focus",
+                            "focus_on_update": True,
+                            "source_instance_id": instance_id,
+                            "target_tab_instance_id": controlled["other_tab_instance_id"],
+                            "url": "https://tabbridge.invalid/focus",
+                            "title": "",
+                        },
+                    )
+                return
             if msg["action"] == "tab_closed" and controlled["sync_close"]:
                 other_peer = self._find_peer(controlled["other_instance_id"], instance_id)
                 if other_peer is not None:
@@ -817,6 +1236,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_browser_mirror_start(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         target_peer = self._find_peer(msg["target_instance_id"], instance_id)
@@ -855,6 +1317,49 @@ class TabBridgeBroker:
             },
         )
 
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _handle_browser_mirror_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         controlled = self.store.control_browser_mirror(
@@ -868,6 +1373,49 @@ class TabBridgeBroker:
                 (controlled["source_instance_id"], controlled["target_instance_id"]),
                 msg["event_id"],
             )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _send_shared_settings(
+        self, peer: ClientSession, event_id: str, settings: dict[str, Any]
+    ) -> None:
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_settings",
+                "event_id": event_id,
+                "excluded_domains": settings["excluded_domains"],
+                "show_full_url": settings["show_full_url"],
+                "duplicate_policy": settings["duplicate_policy"],
+            },
+        )
+
+    def _handle_settings_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        updated = self.store.update_shared_settings(
+            event_id=msg["event_id"],
+            actor_instance_id=instance_id,
+            excluded_domains=msg["excluded_domains"],
+            show_full_url=msg["show_full_url"],
+            duplicate_policy=msg["duplicate_policy"],
+        )
+        if updated:
+            for sock, client in list(self.clients.items()):
+                if sock is not session.sock and client.authenticated and client.instance_id:
+                    self._send_shared_settings(client, msg["event_id"], updated)
+                    self.store.mark_settings_synced(client.instance_id, updated["version"])
         remote_tabs = self.store.get_remote_tabs(instance_id)
         self._safe_send(
             session.sock,

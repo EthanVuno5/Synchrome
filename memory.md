@@ -59,7 +59,7 @@ tabbridge/
 - [x] `AGENT.md` and `PLAN.md` authored
 - [x] Environment & browser versions verified
 - [x] `memory.md` created
-- [ ] Git repository & `.gitignore` initialized (must ignore runtime `data/`, build outputs, secrets, venvs)
+- [x] Git repository & `.gitignore` initialized (must ignore runtime `data/`, build outputs, secrets, venvs)
 
 ### Milestone 0 — Verify Assumptions & Spike the Bridge *(COMPLETE)*
 - [x] Build MV3 extension spike (`extension/manifest.json`, `src/background/service_worker.ts`, `src/popup/`, `src/shared/`) with deterministic key (`febgngpapfbjfaeepadcfiigiigbeang`)

@@ -2,10 +2,12 @@
   "name": "tabbridge-extension",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "description": "TabBridge Manifest V3 extension (Milestone 0 spike)",
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node --test tests/*.test.mjs"
   },
   "devDependencies": {
     "@types/chrome": "0.0.287",

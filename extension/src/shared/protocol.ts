@@ -70,6 +70,7 @@ export type MirrorAction =
   | "resume"
   | "unpair"
   | "tab_closed"
+  | "focus_target"
   | "toggle_two_way"
   | "toggle_focus"
   | "toggle_sync_close";
@@ -201,6 +202,17 @@ export interface BrowserMirrorControlMessage {
   created_at: string;
 }
 
+export interface SettingsUpdateMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "settings_update";
+  event_id: string;
+  source_instance_id: string;
+  excluded_domains: string[];
+  show_full_url: boolean;
+  duplicate_policy: DuplicatePolicy;
+  created_at: string;
+}
+
 export type OutboundMessage =
   | HelloMessage
   | PingMessage
@@ -213,7 +225,8 @@ export type OutboundMessage =
   | MirrorUpdateMessage
   | MirrorControlMessage
   | BrowserMirrorStartMessage
-  | BrowserMirrorControlMessage;
+  | BrowserMirrorControlMessage
+  | SettingsUpdateMessage;
 
 export interface InboundAckMessage {
   protocol_version: number;
@@ -252,7 +265,7 @@ export interface InboundMirrorDeliverMessage {
   event_id: string;
   causation_id: string;
   mirror_id: string;
-  mode: "open" | "update" | "close";
+  mode: "open" | "update" | "close" | "focus";
   focus_on_update: boolean;
   source_instance_id: string;
   target_tab_instance_id: string | null;
@@ -268,6 +281,15 @@ export interface InboundMirrorStateMessage {
   browser_mirrors?: BrowserMirrorInfo[];
 }
 
+export interface InboundSharedSettingsMessage {
+  protocol_version: number;
+  type: "shared_settings";
+  event_id: string;
+  excluded_domains: string[];
+  show_full_url: boolean;
+  duplicate_policy: DuplicatePolicy;
+}
+
 export interface InboundErrorMessage {
   protocol_version: number;
   type: "error";
@@ -281,6 +303,7 @@ export type InboundMessage =
   | InboundTransferDeliverMessage
   | InboundMirrorDeliverMessage
   | InboundMirrorStateMessage
+  | InboundSharedSettingsMessage
   | InboundErrorMessage;
 
 export interface LocalBridgeStatus {

@@ -301,6 +301,18 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
       [STORAGE_BROWSER_MIRRORS]: msg.browser_mirrors ?? [],
     });
     void ensureBrowserMirrorTabs();
+  } else if (msg.type === "shared_settings") {
+    const before = await getSettings();
+    const after = await saveSettings({
+      excludedDomains: msg.excluded_domains,
+      showFullUrl: msg.show_full_url,
+      duplicatePolicy: msg.duplicate_policy,
+    });
+    const domainsChanged =
+      JSON.stringify(before.excludedDomains) !== JSON.stringify(after.excludedDomains);
+    if (domainsChanged && after.enabled) {
+      await syncState();
+    }
   } else if (msg.type === "mirror_deliver") {
     const isNew = await markDeliverySeen(msg.causation_id);
     if (!isNew) return;
@@ -334,6 +346,17 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
       }
       return undefined;
     };
+
+    if (msg.mode === "focus") {
+      const localTabId = resolveLocalTabId();
+      if (typeof localTabId === "number") {
+        const focusedTab = await chrome.tabs.update(localTabId, { active: true }).catch(() => null);
+        if (focusedTab) {
+          await chrome.windows.update(focusedTab.windowId, { focused: true }).catch(() => undefined);
+        }
+      }
+      return;
+    }
 
     if (msg.mode === "close") {
       const localTabId = resolveLocalTabId();
@@ -398,6 +421,7 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
       }
     }
   } else if (msg.type === "error") {
+    inFlightMirrorStarts.clear();
     await updateStatus({
       lastEventType: "error",
       lastError: `${msg.code}: ${msg.message}`,
@@ -585,6 +609,7 @@ async function startMirrorForTab(
     return { ok: true };
   }
   inFlightMirrorStarts.add(key);
+  setTimeout(() => inFlightMirrorStarts.delete(key), 5000);
 
   sendToNative({
     protocol_version: PROTOCOL_VERSION,
@@ -637,6 +662,7 @@ async function ensureBrowserMirrorTabs(): Promise<void> {
       if (!filtered) continue;
 
       inFlightMirrorStarts.add(key);
+      setTimeout(() => inFlightMirrorStarts.delete(key), 5000);
       sendToNative({
         protocol_version: PROTOCOL_VERSION,
         type: "mirror_start",
@@ -1034,16 +1060,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.action === "mirror_focus_tab" && typeof message.mirrorId === "string") {
     void (async () => {
-      const tabId = await findLocalTabIdForMirror(message.mirrorId);
-      if (typeof tabId !== "number") {
-        sendResponse({ ok: false, error: "Paired tab is not open in this browser." });
+      const instanceId = await getOrCreateInstanceId();
+      const stored = await chrome.storage.local.get(STORAGE_MIRRORS);
+      const mirrors = (stored[STORAGE_MIRRORS] as MirrorInfo[] | undefined) ?? [];
+      const mirror = mirrors.find((m) => m.mirror_id === message.mirrorId);
+      if (!mirror) {
+        sendResponse({ ok: false, error: "Mirror not found." });
         return;
       }
-      const tab = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
-      if (tab) {
-        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined);
+      if (mirror.target_instance_id === instanceId) {
+        const tabId = await findLocalTabIdForMirror(message.mirrorId);
+        if (typeof tabId !== "number") {
+          sendResponse({ ok: false, error: "Target tab is not open." });
+          return;
+        }
+        const tab = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
+        if (tab) {
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined);
+        }
+        sendResponse({ ok: Boolean(tab) });
+        return;
       }
-      sendResponse({ ok: Boolean(tab) });
+      sendToNative({
+        protocol_version: PROTOCOL_VERSION,
+        type: "mirror_control",
+        event_id: crypto.randomUUID(),
+        source_instance_id: instanceId,
+        mirror_id: message.mirrorId,
+        action: "focus_target",
+        created_at: new Date().toISOString(),
+      });
+      sendResponse({ ok: true });
     })();
     return true;
   }
@@ -1132,7 +1179,31 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
-  if (message?.action === "settings_updated" || message?.action === "snapshot") {
+  if (message?.action === "settings_updated") {
+    void (async () => {
+      try {
+        const instanceId = await getOrCreateInstanceId();
+        const settings = await getSettings();
+        sendToNative({
+          protocol_version: PROTOCOL_VERSION,
+          type: "settings_update",
+          event_id: crypto.randomUUID(),
+          source_instance_id: instanceId,
+          excluded_domains: settings.excludedDomains,
+          show_full_url: settings.showFullUrl,
+          duplicate_policy: settings.duplicatePolicy,
+          created_at: new Date().toISOString(),
+        });
+        const status = await syncState();
+        sendResponse({ ok: true, status });
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
+      }
+    })();
+    return true;
+  }
+
+  if (message?.action === "snapshot") {
     void syncState()
       .then((status) => sendResponse({ ok: true, status }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -43,7 +44,8 @@ class TabBridgeStore:
                 instance_created_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL,
                 last_sequence INTEGER NOT NULL DEFAULT 0,
-                is_paused INTEGER NOT NULL DEFAULT 0
+                is_paused INTEGER NOT NULL DEFAULT 0,
+                last_settings_version INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS tabs (
@@ -97,12 +99,30 @@ class TabBridgeStore:
                 sync_close INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS shared_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                version INTEGER NOT NULL DEFAULT 0,
+                excluded_domains_json TEXT NOT NULL DEFAULT '[]',
+                show_full_url INTEGER NOT NULL DEFAULT 0,
+                duplicate_policy TEXT NOT NULL DEFAULT 'always_new',
+                updated_at TEXT NOT NULL
+            );
             """
         )
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(instances)").fetchall()}
         if "profile_color" not in cols:
             self.conn.execute(
                 "ALTER TABLE instances ADD COLUMN profile_color TEXT NOT NULL DEFAULT '#2563eb'"
+            )
+        if "last_settings_version" not in cols:
+            self.conn.execute(
+                "ALTER TABLE instances ADD COLUMN last_settings_version INTEGER NOT NULL DEFAULT 0"
+            )
+        scols = {r["name"] for r in self.conn.execute("PRAGMA table_info(shared_settings)").fetchall()}
+        if "version" not in scols:
+            self.conn.execute(
+                "ALTER TABLE shared_settings ADD COLUMN version INTEGER NOT NULL DEFAULT 0"
             )
         mcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(mirrors)").fetchall()}
         for col_name in ("last_target_sequence", "is_two_way", "focus_on_update", "sync_close"):
@@ -135,9 +155,14 @@ class TabBridgeStore:
         profile_label: str,
         profile_color: str = "#2563eb",
         is_paused: bool = False,
-    ) -> None:
+    ) -> bool:
+        """Insert or update a browser instance. Returns True if this is a brand-new instance."""
         now = _utc_now_iso()
         with self.conn:
+            existing = self.conn.execute(
+                "SELECT 1 FROM instances WHERE browser_instance_id = ?",
+                (browser_instance_id,),
+            ).fetchone()
             self.conn.execute(
                 """
                 INSERT INTO instances (
@@ -161,6 +186,7 @@ class TabBridgeStore:
                     int(is_paused),
                 ),
             )
+            return existing is None
 
     def reconcile_snapshot(
         self,
@@ -507,6 +533,111 @@ class TabBridgeStore:
             for r in rows
         ]
 
+    def get_shared_settings(self) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT version, excluded_domains_json, show_full_url, duplicate_policy FROM shared_settings WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return {
+                "version": 0,
+                "excluded_domains": [],
+                "show_full_url": False,
+                "duplicate_policy": "always_new",
+            }
+        try:
+            domains = json.loads(row["excluded_domains_json"])
+            if not isinstance(domains, list):
+                domains = []
+        except json.JSONDecodeError:
+            domains = []
+        return {
+            "version": int(row["version"]),
+            "excluded_domains": domains,
+            "show_full_url": bool(row["show_full_url"]),
+            "duplicate_policy": row["duplicate_policy"],
+        }
+
+    def get_pending_shared_settings(
+        self, instance_id: str, is_new_instance: bool = False
+    ) -> dict[str, Any] | None:
+        settings = self.get_shared_settings()
+        has_custom = bool(
+            settings["excluded_domains"]
+            or settings["show_full_url"]
+            or settings["duplicate_policy"] != "always_new"
+        )
+        if is_new_instance and has_custom:
+            return settings
+        if settings["version"] == 0:
+            return None
+        row = self.conn.execute(
+            "SELECT last_settings_version FROM instances WHERE browser_instance_id = ?",
+            (instance_id,),
+        ).fetchone()
+        if row is not None and int(row["last_settings_version"]) >= settings["version"]:
+            return None
+        return settings
+
+    def _reset_settings_version_if_all_synced_locked(self) -> None:
+        row = self.conn.execute("SELECT version FROM shared_settings WHERE id = 1").fetchone()
+        if row is None or int(row["version"]) == 0:
+            return
+        current_ver = int(row["version"])
+        behind = self.conn.execute(
+            "SELECT 1 FROM instances WHERE last_settings_version < ? LIMIT 1",
+            (current_ver,),
+        ).fetchone()
+        if behind is None:
+            self.conn.execute("UPDATE shared_settings SET version = 0 WHERE id = 1")
+            self.conn.execute("UPDATE instances SET last_settings_version = 0")
+
+    def mark_settings_synced(self, instance_id: str, version: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE instances SET last_settings_version = ? WHERE browser_instance_id = ?",
+                (version, instance_id),
+            )
+            self._reset_settings_version_if_all_synced_locked()
+
+    def update_shared_settings(
+        self,
+        event_id: str,
+        actor_instance_id: str,
+        excluded_domains: list[str],
+        show_full_url: bool,
+        duplicate_policy: str,
+    ) -> dict[str, Any] | None:
+        now = _utc_now_iso()
+        with self.conn:
+            if not self.record_event_if_new(event_id, actor_instance_id, "settings_update"):
+                return None
+            self.conn.execute(
+                """
+                INSERT INTO shared_settings (id, version, excluded_domains_json, show_full_url, duplicate_policy, updated_at)
+                VALUES (1, 1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    version = shared_settings.version + 1,
+                    excluded_domains_json = excluded.excluded_domains_json,
+                    show_full_url = excluded.show_full_url,
+                    duplicate_policy = excluded.duplicate_policy,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(excluded_domains), int(show_full_url), duplicate_policy, now),
+            )
+            row = self.conn.execute("SELECT version FROM shared_settings WHERE id = 1").fetchone()
+            new_version = int(row["version"]) if row else 1
+            self.conn.execute(
+                "UPDATE instances SET last_settings_version = ? WHERE browser_instance_id = ?",
+                (new_version, actor_instance_id),
+            )
+            self._reset_settings_version_if_all_synced_locked()
+        return {
+            "version": new_version,
+            "excluded_domains": excluded_domains,
+            "show_full_url": show_full_url,
+            "duplicate_policy": duplicate_policy,
+        }
+
     def upsert_browser_mirror(
         self, event_id: str, rule_id: str, source_instance_id: str, target_instance_id: str
     ) -> bool:
@@ -641,3 +772,108 @@ class TabBridgeStore:
             }
             for r in rows
         ]
+
+    def get_shared_settings(self) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT version, excluded_domains_json, show_full_url, duplicate_policy FROM shared_settings WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            return {
+                "version": 0,
+                "excluded_domains": [],
+                "show_full_url": False,
+                "duplicate_policy": "always_new",
+            }
+        try:
+            domains = json.loads(row["excluded_domains_json"])
+            if not isinstance(domains, list):
+                domains = []
+        except json.JSONDecodeError:
+            domains = []
+        return {
+            "version": int(row["version"]),
+            "excluded_domains": domains,
+            "show_full_url": bool(row["show_full_url"]),
+            "duplicate_policy": row["duplicate_policy"],
+        }
+
+    def get_pending_shared_settings(
+        self, instance_id: str, is_new_instance: bool = False
+    ) -> dict[str, Any] | None:
+        settings = self.get_shared_settings()
+        has_custom = bool(
+            settings["excluded_domains"]
+            or settings["show_full_url"]
+            or settings["duplicate_policy"] != "always_new"
+        )
+        if is_new_instance and has_custom:
+            return settings
+        if settings["version"] == 0:
+            return None
+        row = self.conn.execute(
+            "SELECT last_settings_version FROM instances WHERE browser_instance_id = ?",
+            (instance_id,),
+        ).fetchone()
+        if row is not None and int(row["last_settings_version"]) >= settings["version"]:
+            return None
+        return settings
+
+    def _reset_settings_version_if_all_synced_locked(self) -> None:
+        row = self.conn.execute("SELECT version FROM shared_settings WHERE id = 1").fetchone()
+        if row is None or int(row["version"]) == 0:
+            return
+        current_ver = int(row["version"])
+        behind = self.conn.execute(
+            "SELECT 1 FROM instances WHERE last_settings_version < ? LIMIT 1",
+            (current_ver,),
+        ).fetchone()
+        if behind is None:
+            self.conn.execute("UPDATE shared_settings SET version = 0 WHERE id = 1")
+            self.conn.execute("UPDATE instances SET last_settings_version = 0")
+
+    def mark_settings_synced(self, instance_id: str, version: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE instances SET last_settings_version = ? WHERE browser_instance_id = ?",
+                (version, instance_id),
+            )
+            self._reset_settings_version_if_all_synced_locked()
+
+    def update_shared_settings(
+        self,
+        event_id: str,
+        actor_instance_id: str,
+        excluded_domains: list[str],
+        show_full_url: bool,
+        duplicate_policy: str,
+    ) -> dict[str, Any] | None:
+        now = _utc_now_iso()
+        with self.conn:
+            if not self.record_event_if_new(event_id, actor_instance_id, "settings_update"):
+                return None
+            self.conn.execute(
+                """
+                INSERT INTO shared_settings (id, version, excluded_domains_json, show_full_url, duplicate_policy, updated_at)
+                VALUES (1, 1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    version = shared_settings.version + 1,
+                    excluded_domains_json = excluded.excluded_domains_json,
+                    show_full_url = excluded.show_full_url,
+                    duplicate_policy = excluded.duplicate_policy,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(excluded_domains), int(show_full_url), duplicate_policy, now),
+            )
+            row = self.conn.execute("SELECT version FROM shared_settings WHERE id = 1").fetchone()
+            new_version = int(row["version"]) if row else 1
+            self.conn.execute(
+                "UPDATE instances SET last_settings_version = ? WHERE browser_instance_id = ?",
+                (new_version, actor_instance_id),
+            )
+            self._reset_settings_version_if_all_synced_locked()
+        return {
+            "version": new_version,
+            "excluded_domains": excluded_domains,
+            "show_full_url": show_full_url,
+            "duplicate_policy": duplicate_policy,
+        }

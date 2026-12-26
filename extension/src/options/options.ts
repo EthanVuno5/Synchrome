@@ -44,4 +44,10 @@ form.addEventListener("submit", (event) => {
     });
 });
 
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && changes["tabbridge_settings"]) {
+    void load();
+  }
+});
+
 void load();

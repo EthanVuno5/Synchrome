@@ -144,6 +144,7 @@ ALLOWED_MIRROR_ACTIONS = frozenset(
         "resume",
         "unpair",
         "tab_closed",
+        "focus_target",
         "toggle_two_way",
         "toggle_focus",
         "toggle_sync_close",
@@ -174,6 +175,20 @@ BROWSER_MIRROR_CONTROL_FIELDS = frozenset(
 ALLOWED_BROWSER_MIRROR_ACTIONS = frozenset(
     {"pause", "resume", "unpair", "toggle_two_way", "toggle_focus", "toggle_sync_close"}
 )
+SETTINGS_UPDATE_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "excluded_domains",
+        "show_full_url",
+        "duplicate_policy",
+        "created_at",
+    }
+)
+ALLOWED_DUPLICATE_POLICIES = frozenset({"always_new", "focus_existing", "ask"})
+MAX_EXCLUDED_DOMAINS = 200
 TAB_FIELDS = frozenset(
     {
         "tab_instance_id",
@@ -295,6 +310,8 @@ def validate_message(raw: Any) -> dict[str, Any]:
         expected = BROWSER_MIRROR_START_FIELDS
     elif msg_type == "browser_mirror_control":
         expected = BROWSER_MIRROR_CONTROL_FIELDS
+    elif msg_type == "settings_update":
+        expected = SETTINGS_UPDATE_FIELDS
     else:
         raise ProtocolValidationError("unknown_type", "Unknown or unsupported message type")
 
@@ -368,6 +385,23 @@ def validate_message(raw: Any) -> dict[str, Any]:
         if action not in ALLOWED_BROWSER_MIRROR_ACTIONS:
             raise ProtocolValidationError("invalid_mirror_action", "Unsupported browser mirror action")
 
+    elif msg_type == "settings_update":
+        domains = raw.get("excluded_domains")
+        if not isinstance(domains, list) or len(domains) > MAX_EXCLUDED_DOMAINS:
+            raise ProtocolValidationError("invalid_domains", "excluded_domains must be a bounded list")
+        cleaned_domains: list[str] = []
+        for d in domains:
+            if not isinstance(d, str) or not d or len(d) > MAX_HOSTNAME_LENGTH:
+                raise ProtocolValidationError("invalid_domain", "Each excluded domain must be a valid string")
+            cleaned_domains.append(d.strip().lower())
+        show_full = raw.get("show_full_url")
+        if not isinstance(show_full, bool):
+            raise ProtocolValidationError("invalid_show_full_url", "show_full_url must be a boolean")
+        dup_policy = _require_str(raw, "duplicate_policy", 32)
+        if dup_policy not in ALLOWED_DUPLICATE_POLICIES:
+            raise ProtocolValidationError("invalid_duplicate_policy", "Unsupported duplicate_policy")
+        return {**raw, "excluded_domains": cleaned_domains}
+
     elif msg_type == "transfer_request":
         target = raw.get("target_instance_id")
         if not isinstance(target, str) or len(target) > MAX_ID_LENGTH:
@@ -416,5 +450,22 @@ def validate_message(raw: Any) -> dict[str, Any]:
         action = _require_str(raw, "action", 32)
         if action not in ALLOWED_BROWSER_MIRROR_ACTIONS:
             raise ProtocolValidationError("invalid_mirror_action", "Unsupported browser mirror action")
+
+    elif msg_type == "settings_update":
+        domains = raw.get("excluded_domains")
+        if not isinstance(domains, list) or len(domains) > MAX_EXCLUDED_DOMAINS:
+            raise ProtocolValidationError("invalid_domains", "excluded_domains must be a bounded list")
+        cleaned_domains: list[str] = []
+        for d in domains:
+            if not isinstance(d, str) or not d or len(d) > MAX_HOSTNAME_LENGTH:
+                raise ProtocolValidationError("invalid_domain", "Each excluded domain must be a valid string")
+            cleaned_domains.append(d.strip().lower())
+        show_full = raw.get("show_full_url")
+        if not isinstance(show_full, bool):
+            raise ProtocolValidationError("invalid_show_full_url", "show_full_url must be a boolean")
+        dup_policy = _require_str(raw, "duplicate_policy", 32)
+        if dup_policy not in ALLOWED_DUPLICATE_POLICIES:
+            raise ProtocolValidationError("invalid_duplicate_policy", "Unsupported duplicate_policy")
+        return {**raw, "excluded_domains": cleaned_domains}
 
     return dict(raw)
