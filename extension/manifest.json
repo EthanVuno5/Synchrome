@@ -11,15 +11,15 @@
     "contextMenus"
   ],
   "commands": {
-    "send-current-tab": {
+    "move-current-tab": {
       "suggested_key": {
         "default": "Alt+Shift+T",
         "mac": "Command+Shift+Y"
       },
-      "description": "Send current tab to other connected browser"
-    },
-    "move-current-tab": {
       "description": "Move current tab to other connected browser (closes source tab)"
+    },
+    "send-current-tab": {
+      "description": "Send current tab to other connected browser"
     }
   },
   "background": {

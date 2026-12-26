@@ -19,6 +19,7 @@ export interface RemoteTabItem {
   browser_family: BrowserFamily;
   profile_label: string;
   profile_color: string;
+  window_local_id?: number;
   hostname: string;
   url: string;
   title: string;
@@ -256,6 +257,7 @@ export interface InboundTransferDeliverMessage {
   source_instance_id: string;
   source_browser_family: BrowserFamily;
   source_profile_label: string;
+  target_window_number?: number | null;
   tabs: RedactedTab[];
 }
 

@@ -1,146 +1,124 @@
-# memory.md — TabBridge Project Memory & Handoff
+# memory.md — TabBridge Project Memory & Agent Handoff
 
 > **Last updated:** 2026-12-27  
-> **Status:** Milestones 0, 1, 2, and 3 Complete (verified in Chrome & Brave); Milestone 4 paused until explicitly requested  
-> **Sources of truth:** [AGENT.md](AGENT.md) (agent workflow & guardrails) and [PLAN.md](PLAN.md) (product & engineering plan). If they conflict, stop and ask the owner.
+> **Current State:** **Milestones 0, 1, 2, and 3 COMPLETE** (verified automatically + manually in Chrome & Brave). **Milestone 4 (Cross-Device) is PAUSED** until explicitly requested by the owner.  
+> **Sources of truth:** [AGENT.md](AGENT.md) (workflow, permissions, guardrails) and [PLAN.md](PLAN.md) (product & engineering plan).
 
 ---
 
-## 1. Project Overview
+## 1. Environment & Tooling (Verified)
 
-**TabBridge** (codename) is a privacy-first, local-first tab continuity system for **Google Chrome** and **Brave** on **macOS** (Phase 1: same machine).
-
-- **Goal:** Make tabs across Chromium-based browsers feel like one shared workspace without cloud accounts, telemetry, or content scripts.
-- **Core Stack:**
-  - **Extension:** TypeScript + Manifest V3, minimal HTML/CSS UI (no heavy UI frameworks).
-  - **Local Core / Native Host:** Python 3 (stdlib first), SQLite for durable state, Unix domain socket for local IPC/fan-out (if separate host processes require a broker).
-- **Phase 1 Default Mode:** **Shared Tab Shelf** (view remote tabs, one-click open locally without closing source tab). Selected-tab transfer (M2) and opt-in one-way live mirroring (M3) come later. Cross-device encrypted sync (M4) is out of scope until explicitly requested.
-
----
-
-## 2. Verified Environment & Repo State
-
-Checked on `2026-12-27` (read-only):
 - **OS:** macOS `27.3.1` (Build `26C91`)
-- **Python:** `3.13.7`
+- **Python:** `3.13.7` (`/Library/Frameworks/Python.framework/Versions/3.13/bin/python3`; note macOS GUI apps have minimal `PATH` where `/usr/bin/python3` is `3.9.6`, so `install-macos.sh` pins the exact `python3` binary in `nm_host.sh` and all Python code stays 3.9+ compatible with `from __future__ import annotations`).
 - **Node.js / npm:** `v26.3.0` / `11.16.0`
-- **Google Chrome:** `159.0.8154.113` (`/Applications/Google Chrome.app`)
-- **Brave Browser:** `159.1.101.68` (`/Applications/Brave Browser.app`)
-- **Git:** Not yet initialized (`not a git repository`).
+- **Target Browsers:** Google Chrome `159.0.8154.113`, Brave Browser `159.1.101.68`
+- **Deterministic Extension ID:** `febgngpapfbjfaeepadcfiigiigbeang` (via `"key"` in `extension/manifest.json`)
+- **Git:** Initialized with `.gitignore` (excludes `data/`, `node_modules/`, `extension/dist/`, `__pycache__/`, `*.db`, `*.sock`, `*.log`, `*.pem`).
 
 ---
 
-## 3. File Structure
+## 2. Complete Repository File Map
 
-### Current files
 ```text
 Chrome Sync Extension/
-├── AGENT.md      # Agent rules, permissions, guardrails, milestone workflow
-├── PLAN.md       # Full product & engineering plan (status: Proposed)
-└── memory.md     # This file (project state, checklist, quick reference)
+├── AGENT.md                                  # Agent rules, privacy guardrails, milestone workflow
+├── PLAN.md                                   # Product & engineering plan (M0–M3 marked COMPLETE)
+├── README.md                                 # End-user guide (setup, modes, shortcuts, settings, uninstall)
+├── memory.md                                 # This handoff file
+├── .gitignore
+├── docs/
+│   ├── protocol.md                           # Protocol v1 overview
+│   ├── security.md                           # Phase 1 data minimization & IPC hardening
+│   └── decisions/
+│       ├── 0001-native-messaging-ipc.md      # Thin nm_host.py -> authenticated UDS -> single broker.py
+│       └── 0002-opt-in-mirroring.md          # Mirroring ownership, causation_id, loop prevention
+├── extension/
+│   ├── manifest.json                         # MV3, fixed key, permissions: tabs, storage, nativeMessaging, contextMenus
+│   ├── package.json                          # "type": "module", typescript 5.7.3, @types/chrome 0.0.287; `npm test`
+│   ├── tsconfig.json                         # ES2022 + bundler, strict: true, outDir: ./dist
+│   ├── tests/filter.test.mjs                 # 3 Node `node:test` unit tests for filter & domain normalization
+│   └── src/
+│       ├── shared/
+│       │   ├── protocol.ts                   # All TS protocol v1 types, LocalBridgeStatus, TabBridgeSettings
+│       │   ├── filter.ts                     # filterAndRedactTab(), isDomainExcluded() (incognito, OAuth, params)
+│       │   └── settings.ts                   # getSettings(), saveSettings(), normalizeDomains(), normalizeHexColor()
+│       ├── background/service_worker.ts      # Top-level listeners, connectNative, window ordering, transfer/move,
+│       │                                     # 1-way/2-way/whole-browser mirrors, dynamic context menus, settings sync
+│       ├── popup/
+│       │   ├── popup.html                    # 4-mode UI (Shelf/Send/Move/Mirrors), profile boxes, light-forced select
+│       │   └── popup.ts                      # Renders remote/local profile+window boxes, multi-select, mirror controls
+│       └── options/
+│           ├── options.html                  # Settings UI (enabled, showFullUrl, duplicatePolicy, profile, excludedDomains)
+│           └── options.ts                    # Loads/saves settings, notifies SW (`settings_updated`), live storage listener
+├── native/
+│   ├── host/nm_host.py                       # Thin Native Messaging stdio <-> UDS adapter (stdout strictly for frames)
+│   ├── core/
+│   │   ├── auth.py                           # Runtime dir (~/Library/Application Support/TabBridge/data), 0600 ipc.secret, flock
+│   │   ├── protocol.py                       # Strict v1 schema validation, MAX_MESSAGE_BYTES=256KB, validate_tab_url()
+│   │   └── broker.py                         # selectors.DefaultSelector UDS broker, 5s idle auto-exit, routing & fan-out
+│   ├── ipc/framing.py                        # 4-byte little-endian length-prefixed JSON framing for stdio & sockets
+│   ├── storage/db.py                         # SQLite WAL store (instances, tabs, seen_events, mirrors, browser_mirrors, shared_settings)
+│   └── tests/
+│       ├── test_protocol.py                  # Schema & URL policy tests
+│       ├── test_storage.py                   # Snapshot reconciliation, dedup, shared_settings version reset tests
+│       ├── test_mirror.py                    # 1-way/2-way mirror, sequence, force sync, close-sync, browser_mirror tests
+│       └── test_broker_integration.py        # Multi-host subprocess integration test over UDS
+└── scripts/
+    ├── install-macos.sh                      # Copies native/ to ~/Library/Application Support/TabBridge/ & registers manifests
+    ├── uninstall-macos.sh                    # Removes manifests & runtime (--purge-data deletes data/ too)
+    └── dev-check.sh                          # Runs `npm run typecheck && npm test` + `python3 -m unittest discover`
 ```
 
-### Planned layout (from `PLAN.md` §4.5 — create only as needed, no empty placeholders)
-```text
-tabbridge/
-├── AGENT.md, PLAN.md, README.md, memory.md, .gitignore
-├── docs/          # protocol.md, security.md, decisions/ (ADRs)
-├── extension/     # manifest.json, src/{background,popup,options,shared,platform}/, assets/, tests/
-├── native/        # host/, core/, ipc/, storage/, policy/, tests/
-├── scripts/       # install-macos.sh, uninstall-macos.sh, dev-check.sh
-└── data/          # runtime only; MUST be gitignored
-```
+---
+
+## 3. Architecture & Key Implementation Details
+
+1. **macOS TCC Constraint (Why `install-macos.sh` copies `native/`):**
+   - Chrome/Brave GUI child processes cannot reliably execute scripts inside `~/Documents/`. Therefore `install-macos.sh` copies `native/` to `~/Library/Application Support/TabBridge/native/`, writes `nm_host.sh` (pinning `python3` and `TABBRIDGE_DATA_DIR=~/Library/Application Support/TabBridge/data`), and registers `com.tabbridge.host.json` in both Chrome and Brave `NativeMessagingHosts/` pointing to `nm_host.sh`.
+   - **Rule:** Whenever `native/` is modified, run `./scripts/install-macos.sh` (and `pkill -f native.core.broker` if restarting a live broker).
+2. **Process Lifecycle & Idle Auto-Exit:**
+   - Each browser connection spawns its own `nm_host.py`. Both connect over `broker.sock` (`0600`) authenticated with `ipc.secret` (`0600`, `fcntl.flock` around creation & broker spawn).
+   - `broker.py` uses `selectors.DefaultSelector()` (no busy loops) and **auto-exits 5 seconds after the last browser disconnects** (`idle_exit_seconds=5.0`).
+   - Closed, paused, and offline tabs are **`DELETE`d immediately** from `tabbridge.db` (`seen_events` keeps UUIDs for 7 days).
+3. **Concurrency & Loop Prevention Guards in `service_worker.ts`:**
+   - `inboundMessageQueue` serializes all `port.onMessage` handling so `mirror_deliver` (`mode: "close"`/`"update"`) never races with `mirror_state`.
+   - `suppressedMirrorNavigations` (5s TTL) prevents 2-way mirror echo loops; `suppressedMirrorCloses` + `closingMirrorTabIds` prevent `Sync Close` loops and stop `ensureBrowserMirrorTabs()` from reopening closing tabs.
+   - `inFlightMirrorStarts` (cleared on `mirror_state`, `error`, or 5s TTL) prevents duplicate mirror creation.
+   - `last_sequence` (source) and `last_target_sequence` (target) are tracked separately in `mirrors` so 2-way sequences never collide.
+   - `getOrAssignTabInstanceId()` preserves existing tab IDs in `tabbridge_tab_ids` (never overwrite with a 1-tab map).
+4. **Window Numbering & Same-Profile Transfers:**
+   - `getWindowNumberMap()` maintains `tabbridge_window_order` (`1, 2, ...` by opening order) for normal windows and stores `windowNumber` in `RedactedTab.window_local_id`.
+   - Remote window targeting uses `<instance_id>@win:<num>` (parsed in `broker.py` `_handle_transfer` -> `target_window_number`).
+   - Same-profile window targeting uses `win:<chromeWindowId>` (handled locally in `service_worker.ts`, with local mirrors stored in `tabbridge_local_mirrors` prefixed `local:`).
+5. **Cross-Browser Shared Settings (`shared_settings`):**
+   - `excludedDomains`, `showFullUrl`, and `duplicatePolicy` sync across all connected profiles via `settings_update` / `shared_settings`. `profileLabel`, `profileColor`, and `enabled` (Pause/Resume) stay per-profile.
+   - `shared_settings.version` increments on each save and **auto-resets to `0`** (along with all `instances.last_settings_version = 0`) once all known profiles in `instances` have synced. Brand-new profiles still receive custom settings once on their first `hello`.
 
 ---
 
-## 4. Progress Checklist
+## 4. Protocol v1 Message Types
 
-### Pre-Milestone 0
-- [x] `AGENT.md` and `PLAN.md` authored
-- [x] Environment & browser versions verified
-- [x] `memory.md` created
-- [x] Git repository & `.gitignore` initialized (must ignore runtime `data/`, build outputs, secrets, venvs)
-
-### Milestone 0 — Verify Assumptions & Spike the Bridge *(COMPLETE)*
-- [x] Build MV3 extension spike (`extension/manifest.json`, `src/background/service_worker.ts`, `src/popup/`, `src/shared/`) with deterministic key (`febgngpapfbjfaeepadcfiigiigbeang`)
-- [x] Build Python native host adapter (`native/host/nm_host.py`) and UDS broker (`native/core/broker.py`) with strict v1 schema validation and `0600` IPC secret auth
-- [x] Verify two separate host processes sharing one broker + fan-out + schema validation via `scripts/dev-check.sh` (TypeScript build + 8 Python tests passed)
-- [x] Create `scripts/install-macos.sh`, `scripts/uninstall-macos.sh`, and ADR [docs/decisions/0001-native-messaging-ipc.md](docs/decisions/0001-native-messaging-ipc.md)
-- [x] Owner approval & run `scripts/install-macos.sh` (installed Chrome & Brave `NativeMessagingHosts/com.tabbridge.host.json` + runtime in `~/Library/Application Support/TabBridge`)
-- [x] Manual verification: loaded unpacked `extension/` in Chrome (`159.0.8154.113`) and Brave (`159.1.101.68`); both show Connected and status correctly
-
-### Milestone 1 — Shared Tab Shelf MVP *(COMPLETE)*
-- [x] Shared extension codebase & build scripts (`extension/src/{background,popup,options,shared}/`)
-- [x] Browser/profile identity (`browser_instance_id`, `browser_family`, `profile_label`)
-- [x] Tab event capture + local privacy/URL filtering (incognito, sensitive paths/params, user `excludedDomains`)
-- [x] Startup/reconnect full-snapshot reconciliation
-- [x] Local core state in SQLite (`native/storage/db.py`) with event deduplication & 7-day retention pruning
-- [x] Shared Tab Shelf popup (`extension/src/popup/`) with search/filter, browser pills, and one-click local open (source stays open)
-- [x] Pause/resume & excluded-domain settings (`extension/src/options/`)
-- [x] Minimal diagnostics (no raw URLs) + docs (`README.md`, `docs/protocol.md`, `docs/security.md`) + 9/9 automated tests (`./scripts/dev-check.sh`)
-- [x] Manual verification in Chrome & Brave (open/close/navigate tabs, click Open, pause/resume, exclude domain, incognito)
-
-### Milestone 2 — Selected-Tab Transfer & Usability *(COMPLETE)*
-- [x] Send current tab action (popup **Send Current Tab**, context menu **Send tab to other browser**, shortcut `Cmd+Shift+Y` / `Alt+Shift+T`)
-- [x] Opt-in **Move mode** (popup **Move mode** toggle, context menu **Move tab to other browser (close here)**, command `move-current-tab`; closes source tab only after `ack`)
-- [x] Profile-grouped colored boxes + `#xxxx` short signatures in popup header, destination selector, and box headers
-- [x] Multi-select transfer (**Send Multiple** tab in popup with Select All + **Send Selected**)
-- [x] Destination browser/profile selector (`connected_peers` from `remote_state`)
-- [x] Configurable duplicate URL policy (`always_new`, `focus_existing`, `ask` with inline prompt & queued badge)
-- [x] Transfer deduplication (`event_id` in SQLite `seen_events` + `tabbridge_seen_deliveries` in extension)
-- [x] Immediate `DELETE` for closed/paused/disconnected tabs in SQLite + 5s idle auto-exit in `broker.py`
-- [x] Automated checks passing (`./scripts/dev-check.sh`: TypeScript build + 11/11 Python tests)
-- [x] Manual verification in Chrome & Brave (transfer single/multiple tabs, move mode, profile boxes/signatures, duplicate policy)
-
-### Milestone 3 — Opt-In Mirroring *(COMPLETE)*
-- [x] ADR [docs/decisions/0002-opt-in-mirroring.md](docs/decisions/0002-opt-in-mirroring.md) specifying one-way selected-tab mirror semantics
-- [x] SQLite `mirrors` table with explicit source/target mapping, ownership check, `event_id` deduplication, and monotonic `sequence`
-- [x] Protocol messages (`mirror_start`, `mirror_bind`, `mirror_update`, `mirror_control`, `mirror_deliver`, `mirror_state`) with `causation_id` loop prevention
-- [x] Popup **Mirrors** view (**Mirror Current Tab**, **Pause/Resume**, **Unpair**); no automatic tab closure
-- [x] Automated checks passing (`./scripts/dev-check.sh`: TypeScript build + 14/14 Python tests)
-- [x] Manual verification in Chrome & Brave (mirror tab, navigate source, pause/resume, unpair)
-
-### Milestone 4 — Cross-Device *(Blocked until explicitly requested)*
-- [ ] Threat model, device identity/pairing/revocation, E2E encrypted transport, offline queue
+- **Extension → Core:** `hello`, `ping`, `snapshot`, `pause`, `get_state`, `transfer_request`, `mirror_start`, `mirror_bind`, `mirror_update`, `mirror_control` (`pause`|`resume`|`unpair`|`tab_closed`|`focus_target`|`toggle_two_way`|`toggle_focus`|`toggle_sync_close`), `browser_mirror_start`, `browser_mirror_control`, `settings_update`.
+- **Core → Extension:** `ack`, `pong`, `remote_state` (includes `connected_peers` + `remote_tabs`), `transfer_deliver`, `mirror_deliver` (`open`|`update`|`close`|`focus`), `mirror_state` (includes `mirrors` + `browser_mirrors`), `shared_settings`, `error`.
 
 ---
 
-## 5. Non-Negotiable Guardrails (Quick Reference)
+## 5. Verification & Milestone Checklist
 
-1. **Privacy & Data Minimization:**
-   - **Never** collect: cookies, passwords/credentials, auth state, page DOM/text, form values, screenshots, clipboard, browsing history, downloads, bookmarks, network traffic, keystrokes.
-   - **Exclude** incognito/private windows in MVP.
-   - **Never log full URLs by default** (use event IDs, browser labels, error codes, redacted hostnames).
-   - **Forbidden permissions** without explicit owner approval: `cookies`, `history`, `webRequest`, `debugger`, `<all_urls>`, content scripts.
-2. **Offline / Local-Only (Phase 1):**
-   - No external network requests, cloud sync, analytics, telemetry, or exposed TCP/HTTP listeners.
-3. **Native Messaging & IPC Security:**
-   - Treat extension messages as untrusted; validate `protocol_version`, message type, fields, lengths, and payload size; reject unknown fields/types.
-   - **Keep `stdout` exclusively for Native Messaging frames**; log to `stderr` or a rotating local file.
-   - Restrict Unix socket, secret, and SQLite permissions to current user (`0600`/`0700`); authenticate local IPC peers.
-   - Never execute shell strings or arbitrary paths from IPC; never store long-lived secrets in extension source.
-4. **MV3 Reliability & Performance:**
-   - Register listeners synchronously at module top level; persist required state (service workers suspend/restart anytime).
-   - Event-driven only: no periodic full-tab polling, no busy loops, coalesce rapid updates, reconcile via snapshot on startup/reconnect.
-   - Never auto-close source or destination tabs.
-5. **Owner Approval Required Before:**
-   - Destructive actions / overwriting existing work; global installs or shell/profile edits; registering `launchd` jobs or native messaging manifests (explain exact paths first); opening network ports; adding cloud/telemetry/broad permissions/incognito collection/auto-close/two-way mirroring; committing/pushing to Git.
+- `./scripts/dev-check.sh`: TypeScript `tsc --noEmit`, `tsc`, **3/3** Node unit tests (`extension/tests/filter.test.mjs`), **16/16** Python unit/integration tests (`native/tests/`).
+- [x] **Milestone 0:** Native Messaging + UDS broker proven in Chrome & Brave.
+- [x] **Milestone 1:** Shared Tab Shelf MVP + SQLite + Privacy filtering + Pause/Resume.
+- [x] **Milestone 2:** Send/Move (single, multi-select, clickable rows, shortcuts, dynamic context menus, Open link in…, same-profile windows, duplicate policy).
+- [x] **Milestone 3:** Opt-in 1-Way / 2-Way / Whole-Browser Mirroring + Sync Now, Focus, Auto-Focus, Sync Close.
+- [ ] **Milestone 4 (PAUSED):** Cross-device sync. Do **not** implement until explicitly requested by the owner; must start with a threat model, pairing/key-management/revocation design, and E2E encrypted transport ADR.
 
 ---
 
-## 6. Key Architecture Notes for Next Agent
+## 6. Immediate Next Steps for Future Agents
 
-- **Process Model Risk:** Chrome and Brave Native Messaging likely spawn separate native-host processes per extension connection. Prove this in Milestone 0 before writing full core logic; prefer thin per-connection host adapters talking over an authenticated Unix domain socket to a single local broker owning SQLite.
-- **Transport-Independent Protocol:** Keep extension ↔ core JSON schemas decoupled from Native Messaging/UDS so Phase 3 remote transport can reuse the sync model.
-- **Identifiers:** Never use raw URLs as primary keys. Use opaque UUIDs (`browser_instance_id`, `tab_instance_id`, `event_id`, `origin_event_id`/`causation_id`) + monotonic `sequence` / `revision`.
-- **Dependencies:** Keep minimal and pinned. Use project-local Python venv and project-local Node deps. No Flask/FastAPI/React/Redis/Docker/ORM unless a concrete need is proven and recorded.
-
----
-
-## 7. Immediate Next Step
-
-Start **Milestone 0**:
-1. Initialize `.gitignore` (and `git init` if desired/appropriate — confirm before committing).
-2. Create the smallest MV3 extension + Python Native Messaging host spike.
-3. Verify loading in Chrome (`159.0.8154.113`) and Brave (`159.1.101.68`), inspect their extension IDs, and test the native-host process lifecycle + Unix socket fan-out.
-4. Document the IPC decision in `docs/decisions/` and update this `memory.md` and `PLAN.md`.
+1. **Do NOT start Milestone 4** unless the owner explicitly asks for cross-device sync.
+2. **If asked to harden or polish Phase 1–3:**
+   - Run `./scripts/dev-check.sh` before and after any edits.
+   - Consider implementing incremental tab deltas (`tab_created`/`tab_updated`/`tab_removed`) if benchmarking 150–200+ tabs shows snapshot overhead.
+   - Measure and record idle CPU/RAM + 50/100/200-tab latency baselines (per `PLAN.md` §8 / `AGENT.md` §12).
+   - Never commit or push to Git unless the owner explicitly asks.

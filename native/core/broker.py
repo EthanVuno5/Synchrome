@@ -353,7 +353,14 @@ class TabBridgeBroker:
     def _handle_transfer(self, session: ClientSession, msg: dict[str, Any]) -> None:
         instance_id = msg["source_instance_id"]
         event_id = msg["event_id"]
-        target_id = msg["target_instance_id"]
+        raw_target = msg["target_instance_id"]
+        target_id = raw_target
+        target_window_number: int | None = None
+        if "@win:" in raw_target:
+            base_id, win_part = raw_target.split("@win:", 1)
+            target_id = base_id
+            if win_part.isdigit():
+                target_window_number = int(win_part)
 
         if not self.store.record_event_if_new(event_id, instance_id, "transfer_request"):
             remote_tabs = self.store.get_remote_tabs(instance_id)
@@ -406,6 +413,7 @@ class TabBridgeBroker:
                 "source_instance_id": instance_id,
                 "source_browser_family": session.browser_family,
                 "source_profile_label": session.profile_label,
+                "target_window_number": target_window_number,
                 "tabs": msg["tabs"],
             },
         )
@@ -424,10 +432,11 @@ class TabBridgeBroker:
         )
 
     def _find_peer(self, target_instance_id: str, exclude_instance_id: str) -> ClientSession | None:
+        base_target_id = target_instance_id.split("@win:", 1)[0] if "@win:" in target_instance_id else target_instance_id
         for client in self.clients.values():
             if not client.authenticated or not client.instance_id or client.instance_id == exclude_instance_id:
                 continue
-            if not target_instance_id or client.instance_id == target_instance_id:
+            if not base_target_id or client.instance_id == base_target_id:
                 return client
         return None
 

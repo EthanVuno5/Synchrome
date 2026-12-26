@@ -23,6 +23,10 @@ interface LocalTabItem {
   title: string;
   hostname: string;
   active: boolean;
+  windowId: number;
+  windowNumber: number;
+  isFocusedWindow: boolean;
+  isFocusedTab: boolean;
 }
 
 type PopupMode = "shelf" | "send" | "move" | "mirrors";
@@ -109,21 +113,52 @@ function renderStatus(status: LocalBridgeStatus | null, settings: TabBridgeSetti
 
   const my = getMyProfileInfo();
   myProfileDot.style.backgroundColor = my.color;
-  myProfileText.textContent = `This profile: ${my.label} · #${my.instanceId.slice(0, 4)}`;
+  const focusedTab = localTabs.find((t) => t.isFocusedTab);
+  myProfileText.textContent = focusedTab
+    ? `${my.label} #${my.instanceId.slice(0, 4)} · Win ${focusedTab.windowNumber}: ${focusedTab.title}`
+    : `This profile: ${my.label} · #${my.instanceId.slice(0, 4)}`;
+  myProfileText.title = focusedTab
+    ? `Focused tab in Window ${focusedTab.windowNumber}: ${focusedTab.title} (${focusedTab.hostname})`
+    : "";
   if (profileEditForm.classList.contains("hidden")) {
     inputProfileName.value = settings.profileLabel;
     inputProfileColor.value = my.color;
   }
 }
 
-function renderPeers(peers: ConnectedPeer[]): void {
+function renderPeers(peers: ConnectedPeer[], remoteTabs: RemoteTabItem[]): void {
   const prevValue = targetPeerSelect.value;
   targetPeerSelect.replaceChildren();
 
-  if (peers.length === 0) {
+  // Collect unique local windows ordered 1, 2, ...
+  const localWins = new Map<number, { windowId: number; windowNumber: number; isFocused: boolean }>();
+  for (const t of localTabs) {
+    if (!localWins.has(t.windowNumber)) {
+      localWins.set(t.windowNumber, {
+        windowId: t.windowId,
+        windowNumber: t.windowNumber,
+        isFocused: t.isFocusedWindow,
+      });
+    }
+  }
+  const winList = Array.from(localWins.values()).sort((a, b) => a.windowNumber - b.windowNumber);
+
+  // Collect unique remote windows per peer ordered 1, 2, ...
+  const peerWindows = new Map<string, number[]>();
+  for (const rt of remoteTabs) {
+    const wNum = rt.window_local_id ?? 1;
+    const list = peerWindows.get(rt.source_instance_id) ?? [];
+    if (!list.includes(wNum)) list.push(wNum);
+    peerWindows.set(rt.source_instance_id, list);
+  }
+  for (const list of peerWindows.values()) {
+    list.sort((a, b) => a - b);
+  }
+
+  if (peers.length === 0 && winList.length <= 1) {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = "No destination browser connected";
+    opt.textContent = "No destination browser or other window";
     targetPeerSelect.appendChild(opt);
     targetPeerSelect.disabled = true;
     sendCurrentBtn.disabled = true;
@@ -133,13 +168,40 @@ function renderPeers(peers: ConnectedPeer[]): void {
   targetPeerSelect.disabled = false;
   sendCurrentBtn.disabled = false;
   for (const peer of peers) {
-    const opt = document.createElement("option");
-    opt.value = peer.instance_id;
     const sig = peer.instance_id.slice(0, 4);
-    opt.textContent = `To: ${peer.profile_label} #${sig} (${peer.browser_family})`;
-    targetPeerSelect.appendChild(opt);
+    const label = `${peer.profile_label} #${sig} (${peer.browser_family})`;
+    const rWins = peerWindows.get(peer.instance_id) ?? [];
+    if (rWins.length > 1) {
+      const group = document.createElement("optgroup");
+      group.label = label;
+      for (const wNum of rWins) {
+        const opt = document.createElement("option");
+        opt.value = `${peer.instance_id}@win:${wNum}`;
+        opt.textContent = `To: ${peer.profile_label} #${sig} · Window ${wNum}`;
+        group.appendChild(opt);
+      }
+      targetPeerSelect.appendChild(group);
+    } else {
+      const opt = document.createElement("option");
+      opt.value = peer.instance_id;
+      opt.textContent = `To: ${label}`;
+      targetPeerSelect.appendChild(opt);
+    }
   }
-  if (peers.some((p) => p.instance_id === prevValue)) {
+  if (winList.length > 1) {
+    const my = getMyProfileInfo();
+    const group = document.createElement("optgroup");
+    group.label = `This profile (${my.label} #${my.instanceId.slice(0, 4)})`;
+    for (const w of winList) {
+      const opt = document.createElement("option");
+      opt.value = `win:${w.windowId}`;
+      opt.textContent = `To: Window ${w.windowNumber}${w.isFocused ? " (Current)" : ""}`;
+      group.appendChild(opt);
+    }
+    targetPeerSelect.appendChild(group);
+  }
+  const allOptions = Array.from(targetPeerSelect.options).map((o) => o.value);
+  if (allOptions.includes(prevValue)) {
     targetPeerSelect.value = prevValue;
   }
 }
@@ -319,7 +381,8 @@ function renderShelfMode(remoteTabs: RemoteTabItem[], settings: TabBridgeSetting
 
       const metaEl = document.createElement("div");
       metaEl.className = "tab-meta";
-      metaEl.textContent = settings.showFullUrl ? tab.url : tab.hostname;
+      const winPrefix = tab.window_local_id ? `Win ${tab.window_local_id} · ` : "";
+      metaEl.textContent = `${winPrefix}${settings.showFullUrl ? tab.url : tab.hostname}`;
       info.append(titleEl, metaEl);
 
       const actions = document.createElement("div");
@@ -666,97 +729,132 @@ function renderLocalBoxMode(mode: "send" | "move" | "mirrors"): void {
   }
 
   const my = getMyProfileInfo();
-  const { box, ul } = createProfileBox(
-    my.label,
-    my.instanceId.slice(0, 4),
-    my.family,
-    my.color,
-    `${filtered.length} tab${filtered.length === 1 ? "" : "s"}`
-  );
-
   const verb = mode === "move" ? "Move" : mode === "mirrors" ? "Mirror" : "Send";
 
+  // Group local tabs by Window 1, 2, ... in order of opening
+  const winGroups = new Map<
+    number,
+    { windowNumber: number; isFocusedWindow: boolean; tabs: LocalTabItem[] }
+  >();
   for (const tab of filtered) {
-    const li = document.createElement("li");
-    li.className = "tab-item";
-
-    if (mode === "send" || mode === "move") {
-      const chk = document.createElement("input");
-      chk.type = "checkbox";
-      chk.checked = selectedTabIds.has(tab.id);
-      chk.addEventListener("change", () => {
-        if (chk.checked) {
-          selectedTabIds.add(tab.id);
-        } else {
-          selectedTabIds.delete(tab.id);
-        }
-        selectAllChk.checked = selectedTabIds.size === localTabs.length && localTabs.length > 0;
-        updateActionButtons();
+    const existing = winGroups.get(tab.windowNumber);
+    if (existing) {
+      existing.tabs.push(tab);
+    } else {
+      winGroups.set(tab.windowNumber, {
+        windowNumber: tab.windowNumber,
+        isFocusedWindow: tab.isFocusedWindow,
+        tabs: [tab],
       });
-      li.appendChild(chk);
     }
-
-    const info = document.createElement("div");
-    info.className = "tab-info";
-
-    const titleEl = document.createElement("div");
-    titleEl.className = "tab-title";
-    titleEl.textContent = tab.active ? `• ${tab.title}` : tab.title;
-
-    const metaEl = document.createElement("div");
-    metaEl.className = "tab-meta";
-    metaEl.textContent = tab.hostname;
-    info.append(titleEl, metaEl);
-
-    const actions = document.createElement("div");
-    actions.className = "row-actions";
-
-    const actionBtn = document.createElement("button");
-    actionBtn.type = "button";
-    actionBtn.textContent = verb;
-    actionBtn.disabled = targetPeerSelect.disabled;
-    actionBtn.addEventListener("click", () => {
-      if (mode === "mirrors") {
-        void chrome.runtime
-          .sendMessage({
-            action: "mirror_tab",
-            tabId: tab.id,
-            targetInstanceId: targetPeerSelect.value,
-          })
-          .then((res: { ok: boolean; error?: string }) => {
-            if (res?.ok) {
-              setNotice("Mirror started");
-              setTimeout(() => void loadShelf(), 150);
-            } else {
-              errorEl.textContent = res?.error ?? "Mirror failed";
-            }
-          });
-      } else {
-        const isMove = mode === "move";
-        void chrome.runtime
-          .sendMessage({
-            action: "send_tabs",
-            tabIds: [tab.id],
-            targetInstanceId: targetPeerSelect.value,
-            move: isMove,
-          })
-          .then((res: { ok: boolean; error?: string }) => {
-            if (res?.ok) {
-              setNotice(isMove ? "Moved tab" : "Sent tab");
-              setTimeout(() => void loadLocalTabs(), 150);
-            } else {
-              errorEl.textContent = res?.error ?? "Transfer failed";
-            }
-          });
-      }
-    });
-
-    actions.appendChild(actionBtn);
-    li.append(info, actions);
-    ul.appendChild(li);
   }
 
-  tabListEl.appendChild(box);
+  for (const wg of Array.from(winGroups.values()).sort((a, b) => a.windowNumber - b.windowNumber)) {
+    const { box, ul } = createProfileBox(
+      `${my.label}`,
+      `${my.instanceId.slice(0, 4)} · Window ${wg.windowNumber}${wg.isFocusedWindow ? " (Current)" : ""}`,
+      my.family,
+      my.color,
+      `${wg.tabs.length} tab${wg.tabs.length === 1 ? "" : "s"}`
+    );
+
+    for (const tab of wg.tabs) {
+      const li = document.createElement("li");
+      li.className = tab.isFocusedTab ? "tab-item focused-tab" : "tab-item";
+
+      if (mode === "send" || mode === "move") {
+        li.classList.add("selectable");
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = selectedTabIds.has(tab.id);
+        const setChecked = (checked: boolean): void => {
+          chk.checked = checked;
+          if (checked) {
+            selectedTabIds.add(tab.id);
+          } else {
+            selectedTabIds.delete(tab.id);
+          }
+          selectAllChk.checked = selectedTabIds.size === localTabs.length && localTabs.length > 0;
+          updateActionButtons();
+        };
+        chk.addEventListener("change", () => setChecked(chk.checked));
+        li.addEventListener("click", (event) => {
+          const target = event.target as HTMLElement | null;
+          if (target?.closest("button") || target === chk) return;
+          setChecked(!chk.checked);
+        });
+        li.appendChild(chk);
+      }
+
+      const info = document.createElement("div");
+      info.className = "tab-info";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "tab-title";
+      if (tab.isFocusedTab) {
+        const pill = document.createElement("span");
+        pill.className = "focus-pill";
+        pill.textContent = "Focused";
+        titleEl.append(pill, document.createTextNode(tab.title));
+      } else {
+        titleEl.textContent = tab.active ? `• ${tab.title}` : tab.title;
+      }
+
+      const metaEl = document.createElement("div");
+      metaEl.className = "tab-meta";
+      metaEl.textContent = tab.hostname;
+      info.append(titleEl, metaEl);
+
+      const actions = document.createElement("div");
+      actions.className = "row-actions";
+
+      const actionBtn = document.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.textContent = verb;
+      actionBtn.disabled = targetPeerSelect.disabled;
+      actionBtn.addEventListener("click", () => {
+        if (mode === "mirrors") {
+          void chrome.runtime
+            .sendMessage({
+              action: "mirror_tab",
+              tabId: tab.id,
+              targetInstanceId: targetPeerSelect.value,
+            })
+            .then((res: { ok: boolean; error?: string }) => {
+              if (res?.ok) {
+                setNotice("Mirror started");
+                setTimeout(() => void loadShelf(), 150);
+              } else {
+                errorEl.textContent = res?.error ?? "Mirror failed";
+              }
+            });
+        } else {
+          const isMove = mode === "move";
+          void chrome.runtime
+            .sendMessage({
+              action: "send_tabs",
+              tabIds: [tab.id],
+              targetInstanceId: targetPeerSelect.value,
+              move: isMove,
+            })
+            .then((res: { ok: boolean; error?: string }) => {
+              if (res?.ok) {
+                setNotice(isMove ? "Moved tab" : "Sent tab");
+                setTimeout(() => void loadLocalTabs(), 150);
+              } else {
+                errorEl.textContent = res?.error ?? "Transfer failed";
+              }
+            });
+        }
+      });
+
+      actions.appendChild(actionBtn);
+      li.append(info, actions);
+      ul.appendChild(li);
+    }
+
+    tabListEl.appendChild(box);
+  }
 }
 
 function updateActionButtons(): void {
@@ -788,15 +886,17 @@ function renderActiveView(): void {
 function renderAll(data: ShelfDataResponse): void {
   currentData = data;
   renderStatus(data.status, data.settings);
-  renderPeers(data.connectedPeers);
+  renderPeers(data.connectedPeers, data.remoteTabs);
   renderPendingDuplicates(data.pendingDuplicates);
   renderActiveView();
 }
 
 async function loadShelf(): Promise<void> {
-  const data = (await chrome.runtime.sendMessage({
-    action: "get_shelf_data",
-  })) as ShelfDataResponse;
+  const [data, localRes] = await Promise.all([
+    chrome.runtime.sendMessage({ action: "get_shelf_data" }) as Promise<ShelfDataResponse>,
+    chrome.runtime.sendMessage({ action: "get_local_tabs" }) as Promise<{ tabs: LocalTabItem[] }>,
+  ]);
+  localTabs = localRes?.tabs ?? [];
   renderAll(data);
 }
 
@@ -946,6 +1046,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
       changes["tabbridge_connected_peers"] ||
       changes["tabbridge_pending_duplicates"] ||
       changes["tabbridge_mirrors"] ||
+      changes["tabbridge_local_mirrors"] ||
       changes["tabbridge_browser_mirrors"] ||
       changes["tabbridge_settings"])
   ) {

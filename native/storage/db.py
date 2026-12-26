@@ -286,6 +286,7 @@ class TabBridgeStore:
                 i.browser_family,
                 i.profile_label,
                 i.profile_color,
+                t.window_local_id,
                 t.hostname,
                 t.url,
                 t.title,
@@ -296,7 +297,7 @@ class TabBridgeStore:
             WHERE t.is_available = 1
               AND t.browser_instance_id != ?
               AND i.is_paused = 0
-            ORDER BY i.browser_family ASC, i.profile_label ASC, t.hostname ASC, t.title ASC
+            ORDER BY i.browser_family ASC, i.profile_label ASC, t.window_local_id ASC, t.hostname ASC, t.title ASC
             """,
             (exclude_instance_id,),
         ).fetchall()
@@ -307,6 +308,7 @@ class TabBridgeStore:
                 "browser_family": r["browser_family"],
                 "profile_label": r["profile_label"],
                 "profile_color": r["profile_color"],
+                "window_local_id": r["window_local_id"],
                 "hostname": r["hostname"],
                 "url": r["url"],
                 "title": r["title"],
