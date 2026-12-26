@@ -5,6 +5,16 @@ data/
 *.db-wal
 *.sock
 *.log
+*.lock
+*.secret
+
+# Agent instructions, plans, memory & local security/architecture docs
+AGENT.md
+PLAN.md
+memory.md
+docs/decisions/
+docs/security.md
+docs/protocol.md
 
 # Python
 __pycache__/
@@ -21,6 +31,7 @@ extension/.tsbuildinfo
 *.pem
 *.key
 .env
+.env.*
 
 # macOS
 .DS_Store
