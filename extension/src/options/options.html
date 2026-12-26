@@ -49,12 +49,14 @@
         gap: 8px;
       }
       input[type="text"],
+      select,
       textarea {
         font-family: inherit;
         font-size: 13px;
         padding: 8px 10px;
         border: 1px solid #cbd5e1;
         border-radius: 6px;
+        background: #ffffff;
       }
       textarea {
         min-height: 110px;
@@ -105,9 +107,22 @@
       </label>
 
       <label>
-        <span>Profile label</span>
-        <input id="opt-profile" type="text" maxlength="64" placeholder="e.g. chrome-work" />
-        <span class="hint">Shown beside tabs in the other browser.</span>
+        <span>Duplicate URL policy</span>
+        <select id="opt-duplicate-policy">
+          <option value="always_new">Always open a new tab (default)</option>
+          <option value="focus_existing">Focus existing tab if already open</option>
+          <option value="ask">Ask before opening duplicate URL</option>
+        </select>
+        <span class="hint">Applies when opening remote tabs or receiving transferred tabs.</span>
+      </label>
+
+      <label>
+        <span>Profile label &amp; theme color</span>
+        <div style="display: flex; gap: 8px; align-items: center">
+          <input id="opt-profile" type="text" maxlength="64" placeholder="e.g. Chrome Work" style="flex: 1" />
+          <input id="opt-profile-color" type="color" value="#2563eb" title="Profile box color" style="width: 40px; height: 34px; padding: 2px; border: 1px solid #cbd5e1; border-radius: 6px; cursor: pointer" />
+        </div>
+        <span class="hint">Used as the box header and color theme for this profile's tabs.</span>
       </label>
 
       <label>

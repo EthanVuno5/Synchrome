@@ -1,7 +1,7 @@
 # memory.md — TabBridge Project Memory & Handoff
 
 > **Last updated:** 2026-12-27  
-> **Status:** Milestone 1 (Shared Tab Shelf MVP) implemented & automated checks passing; awaiting manual Chrome/Brave acceptance verification  
+> **Status:** Milestone 2 (Selected-tab transfer & usability) implemented & automated checks passing (11/11); awaiting manual Chrome/Brave verification  
 > **Sources of truth:** [AGENT.md](AGENT.md) (agent workflow & guardrails) and [PLAN.md](PLAN.md) (product & engineering plan). If they conflict, stop and ask the owner.
 
 ---
@@ -80,12 +80,15 @@ tabbridge/
 - [x] Minimal diagnostics (no raw URLs) + docs (`README.md`, `docs/protocol.md`, `docs/security.md`) + 9/9 automated tests (`./scripts/dev-check.sh`)
 - [ ] Manual verification in Chrome & Brave (open/close/navigate tabs, click Open, pause/resume, exclude domain, incognito)
 
-### Milestone 2 — Selected-Tab Transfer & Usability
-- [ ] Send current tab & multi-select transfer
-- [ ] Optional keyboard shortcut & context menu
-- [ ] Destination browser/profile selection
-- [ ] Configurable duplicate URL policy (`always_new` default, `focus_existing`, `ask`)
-- [ ] Clear connection/status indicators
+### Milestone 2 — Selected-Tab Transfer & Usability *(Code & automated tests complete; manual browser verification pending)*
+- [x] Send current tab action (popup **Send Current Tab**, context menu **Send tab to other browser**, shortcut `Cmd+Shift+Y` / `Alt+Shift+T`)
+- [x] Multi-select transfer (**Send Multiple** tab in popup with Select All + **Send Selected**)
+- [x] Destination browser/profile selector (`connected_peers` from `remote_state`)
+- [x] Configurable duplicate URL policy (`always_new`, `focus_existing`, `ask` with inline prompt & queued badge)
+- [x] Transfer deduplication (`event_id` in SQLite `seen_events` + `tabbridge_seen_deliveries` in extension)
+- [x] Immediate `DELETE` for closed/paused/disconnected tabs in SQLite + 5s idle auto-exit in `broker.py`
+- [x] Automated checks passing (`./scripts/dev-check.sh`: TypeScript build + 11/11 Python tests)
+- [ ] Manual verification in Chrome & Brave (transfer single/multiple tabs, shortcut, context menu, duplicate policy)
 
 ### Milestone 3 — Opt-In Mirroring
 - [ ] Decision record specifying exact mirror semantics

@@ -3,9 +3,11 @@ import {
   NATIVE_HOST_NAME,
   PROTOCOL_VERSION,
   type BrowserFamily,
+  type ConnectedPeer,
   type InboundMessage,
   type LocalBridgeStatus,
   type OutboundMessage,
+  type PendingDuplicateTransfer,
   type RedactedTab,
   type RemoteTabItem,
 } from "../shared/protocol.js";
@@ -16,6 +18,11 @@ const STORAGE_SEQUENCE = "tabbridge_sequence";
 const STORAGE_STATUS = "tabbridge_status";
 const STORAGE_TAB_IDS = "tabbridge_tab_ids";
 const STORAGE_REMOTE_TABS = "tabbridge_remote_tabs";
+const STORAGE_CONNECTED_PEERS = "tabbridge_connected_peers";
+const STORAGE_PENDING_DUPS = "tabbridge_pending_duplicates";
+const STORAGE_SEEN_DELIVERIES = "tabbridge_seen_deliveries";
+
+const CONTEXT_MENU_SEND_TAB = "tabbridge-send-current-tab";
 
 let nativePort: chrome.runtime.Port | null = null;
 let pendingSnapshotTimer: number | null = null;
@@ -120,6 +127,92 @@ function sendToNative(message: OutboundMessage): void {
   port.postMessage(message);
 }
 
+async function markDeliverySeen(eventId: string): Promise<boolean> {
+  const stored = await chrome.storage.local.get(STORAGE_SEEN_DELIVERIES);
+  const list = (stored[STORAGE_SEEN_DELIVERIES] as string[] | undefined) ?? [];
+  if (list.includes(eventId)) {
+    return false;
+  }
+  const next = [...list.slice(-99), eventId];
+  await chrome.storage.local.set({ [STORAGE_SEEN_DELIVERIES]: next });
+  return true;
+}
+
+async function updateBadge(count: number): Promise<void> {
+  await chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" });
+  if (count > 0) {
+    await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+  }
+}
+
+async function openUrlWithPolicy(
+  url: string,
+  meta?: {
+    sourceBrowserFamily: BrowserFamily;
+    sourceProfileLabel: string;
+    hostname: string;
+    title: string;
+  },
+  allowInlineAsk = false
+): Promise<{
+  ok: boolean;
+  needsConfirm?: boolean;
+  existingTabId?: number;
+  existingWindowId?: number;
+  error?: string;
+}> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false, error: "Invalid URL" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "Disallowed URL scheme" };
+  }
+
+  const settings = await getSettings();
+  if (settings.duplicatePolicy !== "always_new") {
+    const existingTabs = await chrome.tabs.query({});
+    const match = existingTabs.find((t) => !t.incognito && t.url === url && typeof t.id === "number");
+    if (match && typeof match.id === "number") {
+      if (settings.duplicatePolicy === "focus_existing") {
+        await chrome.tabs.update(match.id, { active: true });
+        await chrome.windows.update(match.windowId, { focused: true });
+        return { ok: true };
+      }
+      if (settings.duplicatePolicy === "ask") {
+        if (allowInlineAsk) {
+          return {
+            ok: true,
+            needsConfirm: true,
+            existingTabId: match.id,
+            existingWindowId: match.windowId,
+          };
+        }
+        const stored = await chrome.storage.local.get(STORAGE_PENDING_DUPS);
+        const queue = (stored[STORAGE_PENDING_DUPS] as PendingDuplicateTransfer[] | undefined) ?? [];
+        queue.push({
+          id: crypto.randomUUID(),
+          source_browser_family: meta?.sourceBrowserFamily ?? "chrome",
+          source_profile_label: meta?.sourceProfileLabel ?? "remote",
+          hostname: meta?.hostname ?? parsed.hostname,
+          url,
+          title: meta?.title ?? parsed.hostname,
+          existingTabId: match.id,
+          existingWindowId: match.windowId,
+        });
+        await chrome.storage.local.set({ [STORAGE_PENDING_DUPS]: queue });
+        await updateBadge(queue.length);
+        return { ok: true };
+      }
+    }
+  }
+
+  await chrome.tabs.create({ url, active: true });
+  return { ok: true };
+}
+
 async function handleNativeMessage(msg: InboundMessage): Promise<void> {
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "ack" || msg.type === "pong") {
@@ -133,7 +226,10 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
       lastError: null,
     });
   } else if (msg.type === "remote_state") {
-    await chrome.storage.local.set({ [STORAGE_REMOTE_TABS]: msg.remote_tabs });
+    await chrome.storage.local.set({
+      [STORAGE_REMOTE_TABS]: msg.remote_tabs,
+      [STORAGE_CONNECTED_PEERS]: msg.connected_peers ?? [],
+    });
     await updateStatus({
       connected: true,
       lastEventType: "remote_state",
@@ -143,6 +239,17 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
       remoteTabCount: msg.remote_tabs.length,
       lastError: null,
     });
+  } else if (msg.type === "transfer_deliver") {
+    const isNew = await markDeliverySeen(msg.event_id);
+    if (!isNew) return;
+    for (const tab of msg.tabs) {
+      await openUrlWithPolicy(tab.url, {
+        sourceBrowserFamily: msg.source_browser_family,
+        sourceProfileLabel: msg.source_profile_label,
+        hostname: tab.hostname,
+        title: tab.title,
+      });
+    }
   } else if (msg.type === "error") {
     await updateStatus({
       lastEventType: "error",
@@ -156,6 +263,7 @@ async function syncState(): Promise<LocalBridgeStatus> {
   const family = await detectBrowserFamily();
   const settings = await getSettings();
   const profileLabel = settings.profileLabel || `${family}-default`;
+  const profileColor = settings.profileColor || (family === "brave" ? "#ea580c" : "#2563eb");
 
   sendToNative({
     protocol_version: PROTOCOL_VERSION,
@@ -164,6 +272,7 @@ async function syncState(): Promise<LocalBridgeStatus> {
     source_instance_id: instanceId,
     browser_family: family,
     profile_label: profileLabel,
+    profile_color: profileColor,
     created_at: new Date().toISOString(),
   });
 
@@ -218,6 +327,55 @@ async function syncState(): Promise<LocalBridgeStatus> {
   });
 }
 
+async function sendTabsToRemote(
+  tabIds: number[],
+  targetInstanceId = ""
+): Promise<{ ok: boolean; count?: number; error?: string }> {
+  const settings = await getSettings();
+  const instanceId = await getOrCreateInstanceId();
+  const allTabs = await chrome.tabs.query({});
+  const idMap = await mapTabIds(allTabs);
+
+  const selected = allTabs.filter(
+    (t) => typeof t.id === "number" && tabIds.includes(t.id)
+  );
+  const redacted: RedactedTab[] = [];
+  for (const tab of selected) {
+    if (typeof tab.id !== "number") continue;
+    const tabInstanceId = idMap[String(tab.id)] ?? crypto.randomUUID();
+    const filtered = filterAndRedactTab(tab, tabInstanceId, settings.excludedDomains);
+    if (filtered) {
+      redacted.push(filtered);
+    }
+  }
+
+  if (redacted.length === 0) {
+    return {
+      ok: false,
+      error: "Selected tab(s) are excluded or private and cannot be shared.",
+    };
+  }
+
+  sendToNative({
+    protocol_version: PROTOCOL_VERSION,
+    type: "transfer_request",
+    event_id: crypto.randomUUID(),
+    source_instance_id: instanceId,
+    target_instance_id: targetInstanceId,
+    created_at: new Date().toISOString(),
+    tabs: redacted.slice(0, 50),
+  });
+  return { ok: true, count: redacted.length };
+}
+
+async function sendCurrentTab(targetInstanceId = ""): Promise<{ ok: boolean; error?: string }> {
+  const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!activeTab || typeof activeTab.id !== "number") {
+    return { ok: false, error: "No active tab found" };
+  }
+  return sendTabsToRemote([activeTab.id], targetInstanceId);
+}
+
 function scheduleSnapshot(): void {
   if (pendingSnapshotTimer !== null) {
     clearTimeout(pendingSnapshotTimer);
@@ -234,11 +392,30 @@ function scheduleSnapshot(): void {
 
 // Register all listeners synchronously at module top level (MV3 requirement).
 chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: CONTEXT_MENU_SEND_TAB,
+      title: "Send tab to other browser",
+      contexts: ["page"],
+    });
+  });
   void syncState();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void syncState();
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === CONTEXT_MENU_SEND_TAB && tab && typeof tab.id === "number") {
+    void sendTabsToRemote([tab.id]);
+  }
+});
+
+chrome.commands.onCommand.addListener((command) => {
+  if (command === "send-current-tab") {
+    void sendCurrentTab();
+  }
 });
 
 chrome.tabs.onCreated.addListener(() => {
@@ -258,37 +435,102 @@ chrome.tabs.onRemoved.addListener(() => {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.action === "get_shelf_data") {
     void Promise.all([
-      chrome.storage.local.get([STORAGE_STATUS, STORAGE_REMOTE_TABS]),
+      chrome.storage.local.get([
+        STORAGE_STATUS,
+        STORAGE_REMOTE_TABS,
+        STORAGE_CONNECTED_PEERS,
+        STORAGE_PENDING_DUPS,
+      ]),
       getSettings(),
     ]).then(([stored, settings]) => {
       sendResponse({
         status: (stored[STORAGE_STATUS] as LocalBridgeStatus | undefined) ?? null,
         remoteTabs: (stored[STORAGE_REMOTE_TABS] as RemoteTabItem[] | undefined) ?? [],
+        connectedPeers: (stored[STORAGE_CONNECTED_PEERS] as ConnectedPeer[] | undefined) ?? [],
+        pendingDuplicates:
+          (stored[STORAGE_PENDING_DUPS] as PendingDuplicateTransfer[] | undefined) ?? [],
         settings,
       });
     });
     return true;
   }
 
-  if (message?.action === "open_remote_tab" && typeof message.url === "string") {
+  if (message?.action === "get_local_tabs") {
     void (async () => {
-      try {
-        const parsed = new URL(message.url);
-        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-          sendResponse({ ok: false, error: "Disallowed URL scheme" });
-          return;
+      const settings = await getSettings();
+      const tabs = await chrome.tabs.query({ currentWindow: true });
+      const items: Array<{ id: number; title: string; hostname: string; active: boolean }> = [];
+      for (const tab of tabs) {
+        if (typeof tab.id !== "number") continue;
+        const filtered = filterAndRedactTab(tab, String(tab.id), settings.excludedDomains);
+        if (filtered) {
+          items.push({
+            id: tab.id,
+            title: filtered.title,
+            hostname: filtered.hostname,
+            active: Boolean(tab.active),
+          });
         }
-        await chrome.tabs.create({ url: message.url, active: true });
-        sendResponse({ ok: true });
-      } catch (err) {
-        sendResponse({ ok: false, error: String(err) });
       }
+      sendResponse({ tabs: items });
+    })();
+    return true;
+  }
+
+  if (message?.action === "send_tabs" && Array.isArray(message.tabIds)) {
+    const ids = message.tabIds.filter((id: unknown): id is number => typeof id === "number");
+    const target = typeof message.targetInstanceId === "string" ? message.targetInstanceId : "";
+    void sendTabsToRemote(ids, target).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === "send_current_tab") {
+    const target = typeof message.targetInstanceId === "string" ? message.targetInstanceId : "";
+    void sendCurrentTab(target).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === "open_remote_tab" && typeof message.url === "string") {
+    void openUrlWithPolicy(message.url, undefined, true).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === "resolve_duplicate") {
+    void (async () => {
+      const resolution = message.resolution as "focus" | "open_new" | "dismiss";
+      if (resolution === "focus" && typeof message.existingTabId === "number") {
+        await chrome.tabs.update(message.existingTabId, { active: true });
+        if (typeof message.existingWindowId === "number") {
+          await chrome.windows.update(message.existingWindowId, { focused: true });
+        }
+      } else if (resolution === "open_new" && typeof message.url === "string") {
+        await chrome.tabs.create({ url: message.url, active: true });
+      }
+      if (typeof message.pendingId === "string") {
+        const stored = await chrome.storage.local.get(STORAGE_PENDING_DUPS);
+        const queue = (stored[STORAGE_PENDING_DUPS] as PendingDuplicateTransfer[] | undefined) ?? [];
+        const next = queue.filter((q) => q.id !== message.pendingId);
+        await chrome.storage.local.set({ [STORAGE_PENDING_DUPS]: next });
+        await updateBadge(next.length);
+      }
+      sendResponse({ ok: true });
     })();
     return true;
   }
 
   if (message?.action === "set_paused" && typeof message.paused === "boolean") {
     void saveSettings({ enabled: !message.paused })
+      .then(() => syncState())
+      .then((status) => sendResponse({ ok: true, status }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (message?.action === "update_profile") {
+    void saveSettings({
+      profileLabel: typeof message.profileLabel === "string" ? message.profileLabel : undefined,
+      profileColor: typeof message.profileColor === "string" ? message.profileColor : undefined,
+    })
       .then(() => syncState())
       .then((status) => sendResponse({ ok: true, status }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));

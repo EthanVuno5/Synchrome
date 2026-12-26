@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import urlparse
 
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 256 * 1024
 MAX_TABS_PER_SNAPSHOT = 500
+MAX_TABS_PER_TRANSFER = 50
 MAX_ID_LENGTH = 128
 MAX_LABEL_LENGTH = 64
 MAX_HOSTNAME_LENGTH = 253
@@ -34,9 +36,11 @@ HELLO_FIELDS = frozenset(
         "source_instance_id",
         "browser_family",
         "profile_label",
+        "profile_color",
         "created_at",
     }
 )
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 PING_FIELDS = frozenset(
     {
         "protocol_version",
@@ -74,6 +78,17 @@ GET_STATE_FIELDS = frozenset(
         "event_id",
         "source_instance_id",
         "created_at",
+    }
+)
+TRANSFER_REQUEST_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "target_instance_id",
+        "created_at",
+        "tabs",
     }
 )
 TAB_FIELDS = frozenset(
@@ -183,6 +198,8 @@ def validate_message(raw: Any) -> dict[str, Any]:
         expected = PAUSE_FIELDS
     elif msg_type == "get_state":
         expected = GET_STATE_FIELDS
+    elif msg_type == "transfer_request":
+        expected = TRANSFER_REQUEST_FIELDS
     else:
         raise ProtocolValidationError("unknown_type", "Unknown or unsupported message type")
 
@@ -202,6 +219,9 @@ def validate_message(raw: Any) -> dict[str, Any]:
         if family not in ALLOWED_BROWSER_FAMILIES:
             raise ProtocolValidationError("invalid_browser_family", "Unsupported browser_family")
         _require_str(raw, "profile_label", MAX_LABEL_LENGTH)
+        color = _require_str(raw, "profile_color", 16)
+        if not HEX_COLOR_RE.match(color):
+            raise ProtocolValidationError("invalid_profile_color", "profile_color must be #rrggbb")
 
     elif msg_type == "pause":
         paused = raw.get("paused")
@@ -215,6 +235,20 @@ def validate_message(raw: Any) -> dict[str, Any]:
         tabs = raw.get("tabs")
         if not isinstance(tabs, list) or len(tabs) > MAX_TABS_PER_SNAPSHOT:
             raise ProtocolValidationError("invalid_tabs", "tabs must be a bounded list")
+        validated_tabs = [_validate_tab(t) for t in tabs]
+        return {**raw, "tabs": validated_tabs}
+
+    elif msg_type == "transfer_request":
+        target = raw.get("target_instance_id")
+        if not isinstance(target, str) or len(target) > MAX_ID_LENGTH:
+            raise ProtocolValidationError(
+                "invalid_target_instance", "target_instance_id must be a string"
+            )
+        tabs = raw.get("tabs")
+        if not isinstance(tabs, list) or len(tabs) == 0 or len(tabs) > MAX_TABS_PER_TRANSFER:
+            raise ProtocolValidationError(
+                "invalid_tabs", f"transfer tabs must be 1..{MAX_TABS_PER_TRANSFER} items"
+            )
         validated_tabs = [_validate_tab(t) for t in tabs]
         return {**raw, "tabs": validated_tabs}
 

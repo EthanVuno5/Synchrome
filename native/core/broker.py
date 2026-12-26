@@ -7,6 +7,7 @@ import os
 import selectors
 import signal
 import socket
+import time
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -47,12 +48,19 @@ class ClientSession:
     host_pid: int = 0
     instance_id: str | None = None
     browser_family: str = "chrome"
+    profile_label: str = "chrome-default"
+    profile_color: str = "#2563eb"
 
 
 class TabBridgeBroker:
     """Event-driven local UDS broker coordinating native-host adapters and SQLite state."""
 
-    def __init__(self, socket_path: Path | None = None, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        socket_path: Path | None = None,
+        db_path: Path | None = None,
+        idle_exit_seconds: float = 5.0,
+    ) -> None:
         self.socket_path = socket_path or get_socket_path()
         self.secret = get_or_create_ipc_secret()
         self.logger = _setup_logger()
@@ -62,6 +70,8 @@ class TabBridgeBroker:
         self.server_sock: socket.socket | None = None
         self.running = False
         self.broker_pid = os.getpid()
+        self.idle_exit_seconds = idle_exit_seconds
+        self._last_nonempty_at: float | None = None
 
     def start(self) -> None:
         if self.socket_path.exists():
@@ -110,6 +120,15 @@ class TabBridgeBroker:
                         self._accept_client()
                     else:
                         self._handle_client_read(key.fileobj)  # type: ignore[arg-type]
+                if self.clients:
+                    self._last_nonempty_at = time.monotonic()
+                elif (
+                    self._last_nonempty_at is not None
+                    and self.idle_exit_seconds > 0
+                    and (time.monotonic() - self._last_nonempty_at) >= self.idle_exit_seconds
+                ):
+                    self.logger.info("broker_idle_exit pid=%d", self.broker_pid)
+                    self.running = False
         finally:
             self.stop()
 
@@ -207,10 +226,13 @@ class TabBridgeBroker:
         if msg_type == "hello":
             family = msg["browser_family"]
             session.browser_family = family
+            session.profile_label = msg["profile_label"]
+            session.profile_color = msg["profile_color"]
             self.store.upsert_instance(
                 browser_instance_id=instance_id,
                 browser_family=family,
                 profile_label=msg["profile_label"],
+                profile_color=msg["profile_color"],
             )
             self.logger.info(
                 "hello instance=%s family=%s host_pid=%d",
@@ -218,6 +240,11 @@ class TabBridgeBroker:
                 family,
                 session.host_pid,
             )
+            self._broadcast_remote_state(exclude_sock=session.sock)
+
+        elif msg_type == "transfer_request":
+            self._handle_transfer(session, msg)
+            return
 
         elif msg_type == "snapshot":
             applied = self.store.reconcile_snapshot(
@@ -270,9 +297,100 @@ class TabBridgeBroker:
         if msg_type == "hello" and remote_tabs:
             self._send_remote_state(session, remote_tabs, msg["event_id"])
 
+    def _connected_peers_for(self, exclude_instance_id: str) -> list[dict[str, str]]:
+        seen: dict[str, dict[str, str]] = {}
+        for client in self.clients.values():
+            if (
+                not client.authenticated
+                or not client.instance_id
+                or client.instance_id == exclude_instance_id
+            ):
+                continue
+            seen[client.instance_id] = {
+                "instance_id": client.instance_id,
+                "browser_family": client.browser_family,
+                "profile_label": client.profile_label,
+                "profile_color": client.profile_color,
+            }
+        return list(seen.values())
+
+    def _handle_transfer(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        event_id = msg["event_id"]
+        target_id = msg["target_instance_id"]
+
+        if not self.store.record_event_if_new(event_id, instance_id, "transfer_request"):
+            remote_tabs = self.store.get_remote_tabs(instance_id)
+            self._safe_send(
+                session.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "ack",
+                    "event_id": event_id,
+                    "host_pid": session.host_pid,
+                    "broker_pid": self.broker_pid,
+                    "connected_instances": self._connected_instance_count(),
+                    "remote_tab_count": len(remote_tabs),
+                },
+            )
+            return
+
+        target_peer: ClientSession | None = None
+        for client in self.clients.values():
+            if not client.authenticated or not client.instance_id or client.instance_id == instance_id:
+                continue
+            if not target_id or client.instance_id == target_id:
+                target_peer = client
+                break
+
+        if target_peer is None:
+            self._safe_send(
+                session.sock,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "error",
+                    "code": "no_target_browser",
+                    "message": "No connected destination browser",
+                },
+            )
+            return
+
+        self.logger.info(
+            "transfer src=%s dst=%s count=%d",
+            instance_id[:8],
+            (target_peer.instance_id or "")[:8],
+            len(msg["tabs"]),
+        )
+        self._safe_send(
+            target_peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "transfer_deliver",
+                "event_id": event_id,
+                "source_instance_id": instance_id,
+                "source_browser_family": session.browser_family,
+                "source_profile_label": session.profile_label,
+                "tabs": msg["tabs"],
+            },
+        )
+        remote_tabs = self.store.get_remote_tabs(instance_id)
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": event_id,
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
     def _send_remote_state(
         self, peer: ClientSession, remote_tabs: list[dict[str, Any]], event_id: str
     ) -> None:
+        peers = self._connected_peers_for(peer.instance_id or "")
         self._safe_send(
             peer.sock,
             {
@@ -282,6 +400,7 @@ class TabBridgeBroker:
                 "host_pid": peer.host_pid,
                 "broker_pid": self.broker_pid,
                 "connected_instances": self._connected_instance_count(),
+                "connected_peers": peers,
                 "remote_tabs": remote_tabs,
             },
         )

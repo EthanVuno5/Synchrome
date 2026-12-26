@@ -33,6 +33,7 @@ class ProtocolValidationTests(unittest.TestCase):
                 "source_instance_id": "inst-1",
                 "browser_family": "chrome",
                 "profile_label": "chrome-default",
+                "profile_color": "#2563eb",
                 "created_at": "2026-12-27T00:00:00Z",
             }
         )
@@ -129,6 +130,53 @@ class ProtocolValidationTests(unittest.TestCase):
                 }
             )
         self.assertEqual(ctx.exception.code, "sensitive_path")
+
+
+    def test_valid_transfer_request(self) -> None:
+        msg = validate_message(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "transfer_request",
+                "event_id": "evt-t1",
+                "source_instance_id": "inst-1",
+                "target_instance_id": "inst-2",
+                "created_at": "2026-12-27T00:00:00Z",
+                "tabs": [_valid_tab()],
+            }
+        )
+        self.assertEqual(msg["type"], "transfer_request")
+
+    def test_rejects_empty_transfer_request(self) -> None:
+        with self.assertRaises(ProtocolValidationError) as ctx:
+            validate_message(
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "transfer_request",
+                    "event_id": "evt-t2",
+                    "source_instance_id": "inst-1",
+                    "target_instance_id": "",
+                    "created_at": "2026-12-27T00:00:00Z",
+                    "tabs": [],
+                }
+            )
+        self.assertEqual(ctx.exception.code, "invalid_tabs")
+
+
+    def test_rejects_invalid_profile_color(self) -> None:
+        with self.assertRaises(ProtocolValidationError) as ctx:
+            validate_message(
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "type": "hello",
+                    "event_id": "evt-color-1",
+                    "source_instance_id": "inst-1",
+                    "browser_family": "chrome",
+                    "profile_label": "chrome-default",
+                    "profile_color": "red",
+                    "created_at": "2026-12-27T00:00:00Z",
+                }
+            )
+        self.assertEqual(ctx.exception.code, "invalid_profile_color")
 
 
 if __name__ == "__main__":

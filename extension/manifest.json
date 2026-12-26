@@ -7,8 +7,18 @@
   "permissions": [
     "tabs",
     "storage",
-    "nativeMessaging"
+    "nativeMessaging",
+    "contextMenus"
   ],
+  "commands": {
+    "send-current-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+T",
+        "mac": "Command+Shift+Y"
+      },
+      "description": "Send current tab to other connected browser"
+    }
+  },
   "background": {
     "service_worker": "dist/background/service_worker.js",
     "type": "module"

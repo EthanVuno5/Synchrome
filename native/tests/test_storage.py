@@ -54,12 +54,23 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(len(remote_after_close), 1)
                 self.assertEqual(remote_after_close[0]["tab_instance_id"], "t1")
 
-                # Pausing hides remote tabs; resuming via snapshot restores them
+                # Pausing deletes tabs immediately; resuming via snapshot restores them
                 self.assertTrue(store.set_paused("evt-3", "brave-1", True))
                 self.assertEqual(store.get_remote_tabs("chrome-1"), [])
+                row_count = store.conn.execute(
+                    "SELECT COUNT(*) FROM tabs WHERE browser_instance_id = ?", ("brave-1",)
+                ).fetchone()[0]
+                self.assertEqual(row_count, 0)
 
                 self.assertTrue(store.reconcile_snapshot("evt-4", "brave-1", 3, [tabs[0]]))
                 self.assertEqual(len(store.get_remote_tabs("chrome-1")), 1)
+
+                # Disconnecting deletes tabs immediately
+                store.mark_instance_offline("brave-1")
+                row_count_offline = store.conn.execute(
+                    "SELECT COUNT(*) FROM tabs WHERE browser_instance_id = ?", ("brave-1",)
+                ).fetchone()[0]
+                self.assertEqual(row_count_offline, 0)
             finally:
                 store.close()
 

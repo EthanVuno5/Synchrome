@@ -18,6 +18,7 @@ export interface RemoteTabItem {
   source_instance_id: string;
   browser_family: BrowserFamily;
   profile_label: string;
+  profile_color: string;
   hostname: string;
   url: string;
   title: string;
@@ -32,6 +33,7 @@ export interface HelloMessage {
   source_instance_id: string;
   browser_family: BrowserFamily;
   profile_label: string;
+  profile_color: string;
   created_at: string;
 }
 
@@ -62,6 +64,26 @@ export interface PauseMessage {
   created_at: string;
 }
 
+export type DuplicatePolicy = "always_new" | "focus_existing" | "ask";
+
+export interface ConnectedPeer {
+  instance_id: string;
+  browser_family: BrowserFamily;
+  profile_label: string;
+  profile_color: string;
+}
+
+export interface PendingDuplicateTransfer {
+  id: string;
+  source_browser_family: BrowserFamily;
+  source_profile_label: string;
+  hostname: string;
+  url: string;
+  title: string;
+  existingTabId: number;
+  existingWindowId: number;
+}
+
 export interface GetStateMessage {
   protocol_version: typeof PROTOCOL_VERSION;
   type: "get_state";
@@ -70,12 +92,23 @@ export interface GetStateMessage {
   created_at: string;
 }
 
+export interface TransferRequestMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "transfer_request";
+  event_id: string;
+  source_instance_id: string;
+  target_instance_id: string;
+  created_at: string;
+  tabs: RedactedTab[];
+}
+
 export type OutboundMessage =
   | HelloMessage
   | PingMessage
   | SnapshotMessage
   | PauseMessage
-  | GetStateMessage;
+  | GetStateMessage
+  | TransferRequestMessage;
 
 export interface InboundAckMessage {
   protocol_version: number;
@@ -94,7 +127,18 @@ export interface InboundRemoteStateMessage {
   host_pid: number;
   broker_pid: number;
   connected_instances: number;
+  connected_peers: ConnectedPeer[];
   remote_tabs: RemoteTabItem[];
+}
+
+export interface InboundTransferDeliverMessage {
+  protocol_version: number;
+  type: "transfer_deliver";
+  event_id: string;
+  source_instance_id: string;
+  source_browser_family: BrowserFamily;
+  source_profile_label: string;
+  tabs: RedactedTab[];
 }
 
 export interface InboundErrorMessage {
@@ -107,6 +151,7 @@ export interface InboundErrorMessage {
 export type InboundMessage =
   | InboundAckMessage
   | InboundRemoteStateMessage
+  | InboundTransferDeliverMessage
   | InboundErrorMessage;
 
 export interface LocalBridgeStatus {
@@ -127,13 +172,17 @@ export interface LocalBridgeStatus {
 export interface TabBridgeSettings {
   enabled: boolean;
   profileLabel: string;
+  profileColor: string;
   excludedDomains: string[];
   showFullUrl: boolean;
+  duplicatePolicy: DuplicatePolicy;
 }
 
 export const DEFAULT_SETTINGS: TabBridgeSettings = {
   enabled: true,
   profileLabel: "",
+  profileColor: "",
   excludedDomains: [],
   showFullUrl: false,
+  duplicatePolicy: "always_new",
 };

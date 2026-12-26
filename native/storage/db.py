@@ -39,6 +39,7 @@ class TabBridgeStore:
                 browser_instance_id TEXT PRIMARY KEY,
                 browser_family TEXT NOT NULL,
                 profile_label TEXT NOT NULL,
+                profile_color TEXT NOT NULL DEFAULT '#2563eb',
                 instance_created_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL,
                 last_sequence INTEGER NOT NULL DEFAULT 0,
@@ -69,6 +70,11 @@ class TabBridgeStore:
             );
             """
         )
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(instances)").fetchall()}
+        if "profile_color" not in cols:
+            self.conn.execute(
+                "ALTER TABLE instances ADD COLUMN profile_color TEXT NOT NULL DEFAULT '#2563eb'"
+            )
 
     def close(self) -> None:
         self.conn.close()
@@ -86,6 +92,7 @@ class TabBridgeStore:
         browser_instance_id: str,
         browser_family: str,
         profile_label: str,
+        profile_color: str = "#2563eb",
         is_paused: bool = False,
     ) -> None:
         now = _utc_now_iso()
@@ -93,16 +100,25 @@ class TabBridgeStore:
             self.conn.execute(
                 """
                 INSERT INTO instances (
-                    browser_instance_id, browser_family, profile_label,
+                    browser_instance_id, browser_family, profile_label, profile_color,
                     instance_created_at, last_seen_at, last_sequence, is_paused
-                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(browser_instance_id) DO UPDATE SET
                     browser_family = excluded.browser_family,
                     profile_label = excluded.profile_label,
+                    profile_color = excluded.profile_color,
                     last_seen_at = excluded.last_seen_at,
                     is_paused = excluded.is_paused
                 """,
-                (browser_instance_id, browser_family, profile_label, now, now, int(is_paused)),
+                (
+                    browser_instance_id,
+                    browser_family,
+                    profile_label,
+                    profile_color,
+                    now,
+                    now,
+                    int(is_paused),
+                ),
             )
 
     def reconcile_snapshot(
@@ -130,14 +146,10 @@ class TabBridgeStore:
                 (now, sequence, browser_instance_id),
             )
 
-            # Mark existing tabs unavailable, then upsert current snapshot tabs
+            # Delete tabs no longer in the current snapshot, then upsert current tabs
             self.conn.execute(
-                """
-                UPDATE tabs
-                SET is_available = 0, removed_at = COALESCE(removed_at, ?)
-                WHERE browser_instance_id = ?
-                """,
-                (now, browser_instance_id),
+                "DELETE FROM tabs WHERE browser_instance_id = ?",
+                (browser_instance_id,),
             )
 
             for tab in tabs:
@@ -185,26 +197,17 @@ class TabBridgeStore:
             )
             if paused:
                 self.conn.execute(
-                    """
-                    UPDATE tabs
-                    SET is_available = 0, removed_at = COALESCE(removed_at, ?)
-                    WHERE browser_instance_id = ?
-                    """,
-                    (now, browser_instance_id),
+                    "DELETE FROM tabs WHERE browser_instance_id = ?",
+                    (browser_instance_id,),
                 )
         return True
 
     def mark_instance_offline(self, browser_instance_id: str) -> None:
-        """Mark tabs unavailable when a browser disconnects cleanly."""
-        now = _utc_now_iso()
+        """Delete tabs immediately when a browser disconnects."""
         with self.conn:
             self.conn.execute(
-                """
-                UPDATE tabs
-                SET is_available = 0, removed_at = COALESCE(removed_at, ?)
-                WHERE browser_instance_id = ?
-                """,
-                (now, browser_instance_id),
+                "DELETE FROM tabs WHERE browser_instance_id = ?",
+                (browser_instance_id,),
             )
 
     def get_remote_tabs(self, exclude_instance_id: str) -> list[dict[str, Any]]:
@@ -215,6 +218,7 @@ class TabBridgeStore:
                 t.browser_instance_id AS source_instance_id,
                 i.browser_family,
                 i.profile_label,
+                i.profile_color,
                 t.hostname,
                 t.url,
                 t.title,
@@ -225,7 +229,7 @@ class TabBridgeStore:
             WHERE t.is_available = 1
               AND t.browser_instance_id != ?
               AND i.is_paused = 0
-            ORDER BY i.browser_family ASC, t.hostname ASC, t.title ASC
+            ORDER BY i.browser_family ASC, i.profile_label ASC, t.hostname ASC, t.title ASC
             """,
             (exclude_instance_id,),
         ).fetchall()
@@ -235,6 +239,7 @@ class TabBridgeStore:
                 "source_instance_id": r["source_instance_id"],
                 "browser_family": r["browser_family"],
                 "profile_label": r["profile_label"],
+                "profile_color": r["profile_color"],
                 "hostname": r["hostname"],
                 "url": r["url"],
                 "title": r["title"],
@@ -247,7 +252,3 @@ class TabBridgeStore:
     def _prune_expired_locked(self) -> None:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=self.retention_days)).isoformat()
         self.conn.execute("DELETE FROM seen_events WHERE created_at < ?", (cutoff,))
-        self.conn.execute(
-            "DELETE FROM tabs WHERE is_available = 0 AND removed_at IS NOT NULL AND removed_at < ?",
-            (cutoff,),
-        )

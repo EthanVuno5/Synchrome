@@ -15,11 +15,11 @@
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         margin: 0;
         padding: 12px;
-        width: 380px;
-        max-height: 540px;
+        width: 400px;
+        max-height: 560px;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 9px;
         background: #f8fafc;
         color: #0f172a;
       }
@@ -59,11 +59,14 @@
         background: #fee2e2;
         color: #991b1b;
       }
-      .header-actions {
+      .header-actions,
+      .row-actions {
         display: flex;
         gap: 6px;
+        align-items: center;
       }
-      button {
+      button,
+      select {
         font-family: inherit;
         font-size: 12px;
         padding: 5px 9px;
@@ -73,8 +76,44 @@
         color: #0f172a;
         cursor: pointer;
       }
-      button:hover {
+      button:hover:not(:disabled) {
         background: #f1f5f9;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      button.primary {
+        background: #0f172a;
+        border-color: #0f172a;
+        color: #ffffff;
+      }
+      button.primary:hover:not(:disabled) {
+        background: #1e293b;
+      }
+      .transfer-bar {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      .transfer-bar select {
+        flex: 1;
+        min-width: 0;
+      }
+      .mode-tabs {
+        display: flex;
+        gap: 6px;
+        border-bottom: 1px solid #e2e8f0;
+        padding-bottom: 6px;
+      }
+      .mode-tab {
+        flex: 1;
+        text-align: center;
+        font-weight: 500;
+      }
+      .mode-tab.active {
+        background: #e2e8f0;
+        border-color: #94a3b8;
       }
       .search-box {
         width: 100%;
@@ -90,7 +129,7 @@
         margin: 0;
         padding: 0;
         overflow-y: auto;
-        max-height: 330px;
+        max-height: 290px;
         display: flex;
         flex-direction: column;
         gap: 6px;
@@ -104,6 +143,7 @@
         background: #ffffff;
         border: 1px solid #e2e8f0;
         border-radius: 8px;
+        flex-shrink: 0;
       }
       .tab-item:hover {
         border-color: #94a3b8;
@@ -142,6 +182,22 @@
         background: #ffedd5;
         color: #c2410c;
       }
+      .dup-banner {
+        background: #fffbeb;
+        border: 1px solid #fde68a;
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .send-controls {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+      }
       .empty {
         font-size: 12px;
         color: #64748b;
@@ -150,6 +206,15 @@
         background: #ffffff;
         border: 1px dashed #cbd5e1;
         border-radius: 8px;
+      }
+      .notice {
+        font-size: 11px;
+        color: #166534;
+        min-height: 14px;
+      }
+      .error {
+        font-size: 11px;
+        color: #991b1b;
       }
       footer {
         display: flex;
@@ -160,9 +225,107 @@
         border-top: 1px solid #e2e8f0;
         padding-top: 8px;
       }
-      .error {
+      .hidden {
+        display: none !important;
+      }
+      .profile-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 9px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 7px;
+        font-size: 12px;
+      }
+      .profile-bar-left {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+      .color-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        flex-shrink: 0;
+      }
+      .profile-edit-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 9px;
+        background: #ffffff;
+        border: 1px solid #cbd5e1;
+        border-radius: 7px;
+      }
+      .profile-edit-row input[type="text"] {
+        flex: 1;
+        min-width: 0;
+        font-size: 12px;
+        padding: 4px 7px;
+        border: 1px solid #cbd5e1;
+        border-radius: 5px;
+      }
+      .profile-edit-row input[type="color"] {
+        width: 28px;
+        height: 26px;
+        padding: 1px;
+        border: 1px solid #cbd5e1;
+        border-radius: 5px;
+        background: #ffffff;
+        cursor: pointer;
+      }
+      .shelf-groups {
+        overflow-y: auto;
+        max-height: 300px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 8px;
+        padding-right: 2px;
+      }
+      .profile-box {
+        border: 1.5px solid #cbd5e1;
+        border-left-width: 4px;
+        border-radius: 8px;
+        background: #ffffff;
+        flex-shrink: 0;
+      }
+      .profile-box-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 10px;
+        border-bottom: 1px solid #e2e8f0;
+        border-top-right-radius: 6px;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .profile-box-title {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .profile-box-count {
         font-size: 11px;
-        color: #991b1b;
+        font-weight: 500;
+        color: #475569;
+      }
+      .profile-box-tabs {
+        list-style: none;
+        margin: 0;
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .profile-box-tabs .tab-item {
+        padding: 6px 8px;
+        border-radius: 6px;
       }
     </style>
   </head>
@@ -174,20 +337,61 @@
       </div>
       <div class="header-actions">
         <button id="btn-pause" type="button">Pause</button>
-        <button id="btn-settings" type="button" title="Settings">Settings</button>
+        <button id="btn-settings" type="button">Settings</button>
       </div>
     </header>
 
-    <input
-      id="search-input"
-      class="search-box"
-      type="search"
-      placeholder="Filter remote tabs by title, domain, or browser…"
-      aria-label="Filter remote tabs"
-    />
+    <div class="profile-bar">
+      <div class="profile-bar-left">
+        <span id="my-profile-dot" class="color-dot"></span>
+        <span id="my-profile-text" style="font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"></span>
+      </div>
+      <button id="btn-edit-profile" type="button">Edit Profile</button>
+    </div>
 
-    <ul id="tab-list" class="tab-list"></ul>
+    <form id="profile-edit-form" class="profile-edit-row hidden">
+      <input id="input-profile-name" type="text" maxlength="64" placeholder="Profile name (e.g. Chrome Work)" />
+      <input id="input-profile-color" type="color" title="Profile theme color" />
+      <button type="submit" class="primary">Save</button>
+    </form>
 
+    <div class="transfer-bar">
+      <select id="target-peer" aria-label="Destination browser"></select>
+      <button id="btn-send-current" class="primary" type="button">Send Current Tab</button>
+    </div>
+
+    <div id="dup-container" class="hidden"></div>
+
+    <div class="mode-tabs">
+      <button id="tab-shelf" class="mode-tab active" type="button">Remote Shelf</button>
+      <button id="tab-send" class="mode-tab" type="button">Send Multiple</button>
+    </div>
+
+    <section id="view-shelf">
+      <input
+        id="search-input"
+        class="search-box"
+        type="search"
+        placeholder="Filter remote tabs by title, domain, or profile…"
+        aria-label="Filter remote tabs"
+      />
+      <div id="tab-list" class="shelf-groups"></div>
+    </section>
+
+    <section id="view-send" class="hidden">
+      <div class="send-controls">
+        <label style="display: flex; align-items: center; gap: 6px; cursor: pointer">
+          <input id="chk-select-all" type="checkbox" />
+          <span>Select all in window</span>
+        </label>
+        <button id="btn-send-selected" class="primary" type="button" disabled>
+          Send Selected (0)
+        </button>
+      </div>
+      <ul id="local-tab-list" class="tab-list" style="margin-top: 8px"></ul>
+    </section>
+
+    <div id="notice" class="notice"></div>
     <div id="error" class="error"></div>
 
     <footer>

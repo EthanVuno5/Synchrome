@@ -455,15 +455,15 @@ Acceptance:
 - No remote server or third-party request occurs.
 - No continuous polling loop is present.
 
-### Milestone 2 — Selected-tab transfer and usability
+### Milestone 2 — Selected-tab transfer and usability *(Code & automated tests complete; manual browser verification pending)*
 
 Tasks:
-1. Add send-current-tab action.
-2. Add multi-select transfer.
-3. Add optional keyboard shortcut and context menu.
-4. Add destination selection if multiple browser profiles exist.
-5. Add duplicate URL policy.
-6. Add clear connection/status indicators.
+1. [x] Add send-current-tab action.
+2. [x] Add multi-select transfer.
+3. [x] Add optional keyboard shortcut and context menu (`Command+Shift+Y` / `Alt+Shift+T`, `contextMenus`).
+4. [x] Add destination selection if multiple browser profiles exist (`connected_peers`).
+5. [x] Add duplicate URL policy (`always_new`, `focus_existing`, `ask`).
+6. [x] Add clear connection/status indicators.
 
 Acceptance:
 - User can transfer one tab or a selection in a few actions.
