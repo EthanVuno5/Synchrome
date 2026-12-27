@@ -1,6 +1,6 @@
-# TabBridge
+# Synchrome
 
-**TabBridge** lets you share, move, and mirror open tabs between **Google Chrome**, **Brave**, and multiple browser profiles or windows on your Mac — **100% locally**, with no cloud account, no servers, and no tracking.
+**Synchrome** lets you share, move, and mirror open tabs between **Google Chrome**, **Brave**, and multiple browser profiles or windows on your Mac — **100% locally**, with no cloud account, no servers, and no tracking.
 
 ---
 
@@ -18,7 +18,7 @@
    ```bash
    cd extension && npm install && npm run build
    ```
-2. **Install the local bridge** (registers TabBridge for Chrome and Brave inside your user `~/Library/Application Support/` folder — no system-wide changes):
+2. **Install the local bridge** (registers Synchrome for Chrome and Brave inside your user `~/Library/Application Support/` folder — no system-wide changes):
    ```bash
    ./scripts/install-macos.sh
    ```
@@ -27,14 +27,14 @@
    - Turn on **Developer mode** (top-right toggle).
    - Click **Load unpacked** and select the `extension/` folder.
    - Repeat for any additional Chrome or Brave profiles you want to connect.
-4. **Pin the icon:** Click the puzzle-piece icon in the browser toolbar and pin **TabBridge** for quick access.
+4. **Pin the icon:** Click the puzzle-piece icon in the browser toolbar and pin **Synchrome** for quick access.
 
 ---
 
 ## Understanding Profiles, Signatures & Windows
 
 When you use multiple Chrome or Brave profiles (or multiple windows in the same profile):
-- **Profile Name & Color:** Click **Edit Profile** at the top of the TabBridge popup to give each profile a name (e.g., *Work*, *Personal*) and pick a color theme. Each profile's tabs appear inside a matching colored box.
+- **Profile Name & Color:** Click **Edit Profile** at the top of the Synchrome popup to give each profile a name (e.g., *Work*, *Personal*) and pick a color theme. Each profile's tabs appear inside a matching colored box.
 - **4-Character Signature (`#xxxx`):** Every profile gets a short unique ID (such as `#e55e`) shown next to its name so you can always tell profiles apart even if two profiles share the same name.
 - **Numbered Windows (`Window 1, 2, …`):** Windows inside a profile are numbered `1, 2, …` in the order they were opened.
 - **Focused Tab:** The top bar displays your currently focused window and tab, and the active tab in your current window is highlighted with a **Focused** badge.
@@ -68,7 +68,7 @@ In the **Mirrors** tab you can mirror **individual tabs** (click **Mirror** on a
 
 ### 3. Right-Click Menus
 
-Right-click **anywhere on a webpage** or on the **TabBridge toolbar icon**:
+Right-click **anywhere on a webpage** or on the **Synchrome toolbar icon**:
 - **Move tab to… (shortcut):** Moves the current tab to the chosen profile (or specific window if that profile has 2+ windows) and closes it here.
 - **Send tab to…:** Copies the current tab to the chosen profile/window.
 
