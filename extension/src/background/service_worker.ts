@@ -1,8 +1,16 @@
 import { filterAndRedactTab } from "../shared/filter.js";
+import { STORAGE_REMOTE_AUDIO_PEERS } from "../shared/audio.js";
 import {
+  applySharedAudioPrefs,
+  executeRemoteAudioControl,
+  handleAudioCaptureStopped,
   handleAudioRuntimeMessage,
   handleAudioTabRemoved,
+  publishAudioPrefsIfNonEmpty,
+  publishCurrentAudioState,
   reconcileOrphanedAudioSessions,
+  setAudioPrefsPublisher,
+  setAudioStatePublisher,
 } from "./audio_controller.js";
 import {
   NATIVE_HOST_NAME,
@@ -167,6 +175,7 @@ function ensurePort(): chrome.runtime.Port {
   port.onDisconnect.addListener(() => {
     const errMsg = chrome.runtime.lastError?.message ?? "Native host disconnected";
     nativePort = null;
+    void chrome.storage.local.set({ [STORAGE_REMOTE_AUDIO_PEERS]: [] });
     void updateStatus({ connected: false, lastError: errMsg });
   });
   nativePort = port;
@@ -379,6 +388,12 @@ async function handleNativeMessage(msg: InboundMessage): Promise<void> {
     if (domainsChanged && after.enabled) {
       await syncState();
     }
+  } else if (msg.type === "remote_audio_state") {
+    await chrome.storage.local.set({ [STORAGE_REMOTE_AUDIO_PEERS]: msg.peers ?? [] });
+  } else if (msg.type === "audio_control_deliver") {
+    await executeRemoteAudioControl(msg.tab_id, msg.command, msg.payload ?? {});
+  } else if (msg.type === "shared_audio_prefs") {
+    await applySharedAudioPrefs(msg.mix_presets ?? [], msg.master_volumes ?? {});
   } else if (msg.type === "mirror_deliver") {
     const isNew = await markDeliverySeen(msg.causation_id);
     if (!isNew) return;
@@ -512,6 +527,7 @@ async function syncState(): Promise<LocalBridgeStatus> {
     profile_color: profileColor,
     created_at: new Date().toISOString(),
   });
+  void publishAudioPrefsIfNonEmpty();
 
   if (!settings.enabled) {
     sendToNative({
@@ -1182,10 +1198,41 @@ function rebuildContextMenus(peers: ConnectedPeer[], remoteTabs: RemoteTabItem[]
   );
 }
 
+setAudioStatePublisher((devices, sessions) => {
+  void getOrCreateInstanceId().then((instanceId) => {
+    sendToNative({
+      protocol_version: PROTOCOL_VERSION,
+      type: "audio_state_update",
+      event_id: crypto.randomUUID(),
+      source_instance_id: instanceId,
+      devices,
+      sessions,
+      created_at: new Date().toISOString(),
+    });
+  });
+});
+
+setAudioPrefsPublisher((mixPresets, masterVolumes) => {
+  void getOrCreateInstanceId().then((instanceId) => {
+    sendToNative({
+      protocol_version: PROTOCOL_VERSION,
+      type: "audio_prefs_update",
+      event_id: crypto.randomUUID(),
+      source_instance_id: instanceId,
+      mix_presets: mixPresets,
+      master_volumes: masterVolumes,
+      created_at: new Date().toISOString(),
+    });
+  });
+});
+
 // Register all listeners synchronously at module top level (MV3 requirement).
 chrome.runtime.onInstalled.addListener(() => {
   rebuildContextMenus([]);
-  void syncState();
+  void syncState().then(() => {
+    void publishCurrentAudioState();
+    void publishAudioPrefsIfNonEmpty();
+  });
   void reconcileOrphanedAudioSessions();
 });
 
@@ -1194,13 +1241,16 @@ chrome.runtime.onStartup.addListener(() => {
     const peers = (res[STORAGE_CONNECTED_PEERS] as ConnectedPeer[] | undefined) ?? [];
     rebuildContextMenus(peers);
   });
-  void syncState();
+  void syncState().then(() => {
+    void publishCurrentAudioState();
+    void publishAudioPrefsIfNonEmpty();
+  });
   void reconcileOrphanedAudioSessions();
 });
 
 chrome.tabCapture.onStatusChanged.addListener((info) => {
   if (info.status === "stopped" || info.status === "error") {
-    void handleAudioTabRemoved(info.tabId);
+    void handleAudioCaptureStopped(info.tabId);
   }
 });
 
@@ -1320,6 +1370,26 @@ chrome.windows.onRemoved.addListener(() => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.action === "audio_remote_control") {
+    void getOrCreateInstanceId().then((instanceId) => {
+      sendToNative({
+        protocol_version: PROTOCOL_VERSION,
+        type: "audio_control",
+        event_id: crypto.randomUUID(),
+        source_instance_id: instanceId,
+        target_instance_id: String(message.targetInstanceId || ""),
+        tab_id: Number(message.tabId),
+        command: message.command,
+        payload:
+          message.payload && typeof message.payload === "object"
+            ? (message.payload as Record<string, unknown>)
+            : {},
+        created_at: new Date().toISOString(),
+      });
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
   if (
     message &&
     typeof message === "object" &&

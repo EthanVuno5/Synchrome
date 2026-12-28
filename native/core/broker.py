@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import selectors
@@ -67,6 +68,9 @@ class TabBridgeBroker:
         self.store = TabBridgeStore(db_path=db_path)
         self.selector = selectors.DefaultSelector()
         self.clients: dict[socket.socket, ClientSession] = {}
+        self.peer_audio: dict[str, dict[str, Any]] = {}
+        self.audio_prefs_path = self.socket_path.parent / "shared_audio_prefs.json"
+        self.shared_audio_prefs = self._load_audio_prefs()
         self.server_sock: socket.socket | None = None
         self.running = False
         self.broker_pid = os.getpid()
@@ -155,9 +159,11 @@ class TabBridgeBroker:
             )
             if not still_connected:
                 self.store.mark_instance_offline(session.instance_id)
+                self.peer_audio.pop(session.instance_id, None)
                 self.logger.info("instance_disconnected instance=%s", session.instance_id[:8])
                 if broadcast:
                     self._broadcast_remote_state(exclude_sock=None)
+                    self._broadcast_remote_audio_state(exclude_sock=None)
 
     def _connected_instance_count(self) -> int:
         return len(
@@ -275,6 +281,18 @@ class TabBridgeBroker:
             self._handle_settings_update(session, msg)
             return
 
+        elif msg_type == "audio_state_update":
+            self._handle_audio_state_update(session, msg)
+            return
+
+        elif msg_type == "audio_control":
+            self._handle_audio_control(session, msg)
+            return
+
+        elif msg_type == "audio_prefs_update":
+            self._handle_audio_prefs_update(session, msg)
+            return
+
         elif msg_type == "snapshot":
             applied = self.store.reconcile_snapshot(
                 event_id=msg["event_id"],
@@ -332,6 +350,10 @@ class TabBridgeBroker:
                 self.store.mark_settings_synced(instance_id, pending["version"])
             if remote_tabs:
                 self._send_remote_state(session, remote_tabs, msg["event_id"])
+            if self.peer_audio:
+                self._send_remote_audio_state(session, msg["event_id"])
+            if self.shared_audio_prefs:
+                self._send_shared_audio_prefs(session, msg["event_id"])
 
     def _connected_peers_for(self, exclude_instance_id: str) -> list[dict[str, str]]:
         seen: dict[str, dict[str, str]] = {}
@@ -1438,6 +1460,128 @@ class TabBridgeBroker:
                 "remote_tab_count": len(remote_tabs),
             },
         )
+
+    def _load_audio_prefs(self) -> dict[str, Any] | None:
+        try:
+            if self.audio_prefs_path.exists():
+                data = json.loads(self.audio_prefs_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return None
+
+    def _save_audio_prefs(self, prefs: dict[str, Any]) -> None:
+        try:
+            self.audio_prefs_path.write_text(json.dumps(prefs), encoding="utf-8")
+            os.chmod(self.audio_prefs_path, 0o600)
+        except OSError:
+            pass
+
+    def _send_shared_audio_prefs(self, peer: ClientSession, event_id: str) -> None:
+        if not self.shared_audio_prefs:
+            return
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "shared_audio_prefs",
+                "event_id": event_id,
+                "mix_presets": self.shared_audio_prefs.get("mix_presets", []),
+                "master_volumes": self.shared_audio_prefs.get("master_volumes", {}),
+            },
+        )
+
+    def _handle_audio_prefs_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        self.shared_audio_prefs = {
+            "mix_presets": msg["mix_presets"],
+            "master_volumes": msg["master_volumes"],
+        }
+        self._save_audio_prefs(self.shared_audio_prefs)
+        for sock, client in list(self.clients.items()):
+            if sock is not session.sock and client.authenticated and client.instance_id:
+                self._send_shared_audio_prefs(client, msg["event_id"])
+        remote_tabs = self.store.get_remote_tabs(msg["source_instance_id"])
+        self._safe_send(
+            session.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "ack",
+                "event_id": msg["event_id"],
+                "host_pid": session.host_pid,
+                "broker_pid": self.broker_pid,
+                "connected_instances": self._connected_instance_count(),
+                "remote_tab_count": len(remote_tabs),
+            },
+        )
+
+    def _handle_audio_state_update(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        instance_id = msg["source_instance_id"]
+        self.peer_audio[instance_id] = {
+            "instance_id": instance_id,
+            "browser_family": session.browser_family,
+            "profile_label": session.profile_label or f"{session.browser_family}-default",
+            "profile_color": session.profile_color or "",
+            "devices": msg["devices"],
+            "sessions": msg["sessions"],
+        }
+        self.logger.info(
+            "audio_state_update instance=%s sessions=%d",
+            instance_id[:8],
+            len(msg["sessions"]),
+        )
+        self._broadcast_remote_audio_state(exclude_sock=session.sock)
+
+    def _handle_audio_control(self, session: ClientSession, msg: dict[str, Any]) -> None:
+        target_id = msg["target_instance_id"]
+        delivered = False
+        for client in self.clients.values():
+            if client.authenticated and client.instance_id == target_id:
+                self._safe_send(
+                    client.sock,
+                    {
+                        "protocol_version": PROTOCOL_VERSION,
+                        "type": "audio_control_deliver",
+                        "event_id": msg["event_id"],
+                        "source_instance_id": msg["source_instance_id"],
+                        "tab_id": msg["tab_id"],
+                        "command": msg["command"],
+                        "payload": msg["payload"],
+                    },
+                )
+                delivered = True
+        self.logger.info(
+            "audio_control from=%s to=%s tab=%d cmd=%s delivered=%s",
+            msg["source_instance_id"][:8],
+            target_id[:8],
+            msg["tab_id"],
+            msg["command"],
+            delivered,
+        )
+
+    def _send_remote_audio_state(self, peer: ClientSession, event_id: str) -> None:
+        if not peer.instance_id:
+            return
+        peers_payload = [
+            entry
+            for inst_id, entry in self.peer_audio.items()
+            if inst_id != peer.instance_id and entry.get("sessions")
+        ]
+        self._safe_send(
+            peer.sock,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "type": "remote_audio_state",
+                "event_id": event_id,
+                "peers": peers_payload,
+            },
+        )
+
+    def _broadcast_remote_audio_state(self, exclude_sock: socket.socket | None) -> None:
+        for sock, peer in list(self.clients.items()):
+            if sock is exclude_sock or not peer.authenticated or not peer.instance_id:
+                continue
+            self._send_remote_audio_state(peer, f"audio-{self.broker_pid}")
 
     def _send_remote_state(
         self, peer: ClientSession, remote_tabs: list[dict[str, Any]], event_id: str

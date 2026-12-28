@@ -189,6 +189,58 @@ SETTINGS_UPDATE_FIELDS = frozenset(
 )
 ALLOWED_DUPLICATE_POLICIES = frozenset({"always_new", "focus_existing", "ask"})
 MAX_EXCLUDED_DOMAINS = 200
+MAX_AUDIO_DEVICES = 32
+MAX_AUDIO_SESSIONS = 32
+AUDIO_STATE_UPDATE_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "devices",
+        "sessions",
+        "created_at",
+    }
+)
+AUDIO_CONTROL_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "target_instance_id",
+        "tab_id",
+        "command",
+        "payload",
+        "created_at",
+    }
+)
+ALLOWED_AUDIO_COMMANDS = frozenset(
+    {
+        "set_sink",
+        "add_output",
+        "remove_output",
+        "set_delay",
+        "set_output_volume",
+        "set_volume",
+        "set_mute",
+        "set_eq",
+        "apply_preset",
+        "stop",
+    }
+)
+AUDIO_PREFS_UPDATE_FIELDS = frozenset(
+    {
+        "protocol_version",
+        "type",
+        "event_id",
+        "source_instance_id",
+        "mix_presets",
+        "master_volumes",
+        "created_at",
+    }
+)
+MAX_MIX_PRESETS = 50
 TAB_FIELDS = frozenset(
     {
         "tab_instance_id",
@@ -312,6 +364,12 @@ def validate_message(raw: Any) -> dict[str, Any]:
         expected = BROWSER_MIRROR_CONTROL_FIELDS
     elif msg_type == "settings_update":
         expected = SETTINGS_UPDATE_FIELDS
+    elif msg_type == "audio_state_update":
+        expected = AUDIO_STATE_UPDATE_FIELDS
+    elif msg_type == "audio_control":
+        expected = AUDIO_CONTROL_FIELDS
+    elif msg_type == "audio_prefs_update":
+        expected = AUDIO_PREFS_UPDATE_FIELDS
     else:
         raise ProtocolValidationError("unknown_type", "Unknown or unsupported message type")
 
@@ -467,5 +525,139 @@ def validate_message(raw: Any) -> dict[str, Any]:
         if dup_policy not in ALLOWED_DUPLICATE_POLICIES:
             raise ProtocolValidationError("invalid_duplicate_policy", "Unsupported duplicate_policy")
         return {**raw, "excluded_domains": cleaned_domains}
+
+    elif msg_type == "audio_state_update":
+        devices = raw.get("devices")
+        sessions = raw.get("sessions")
+        if not isinstance(devices, list) or len(devices) > MAX_AUDIO_DEVICES:
+            raise ProtocolValidationError("invalid_audio_devices", "devices must be a bounded list")
+        if not isinstance(sessions, list) or len(sessions) > MAX_AUDIO_SESSIONS:
+            raise ProtocolValidationError("invalid_audio_sessions", "sessions must be a bounded list")
+        clean_devices: list[dict[str, Any]] = []
+        for dev in devices:
+            if not isinstance(dev, dict):
+                raise ProtocolValidationError("invalid_audio_device", "device must be an object")
+            dev_id = dev.get("deviceId")
+            label = dev.get("label")
+            is_default = dev.get("isDefault")
+            if not isinstance(dev_id, str) or len(dev_id) > MAX_ID_LENGTH:
+                raise ProtocolValidationError("invalid_audio_device", "invalid deviceId")
+            if not isinstance(label, str) or len(label) > MAX_TITLE_LENGTH:
+                raise ProtocolValidationError("invalid_audio_device", "invalid label")
+            if not isinstance(is_default, bool):
+                raise ProtocolValidationError("invalid_audio_device", "invalid isDefault")
+            clean_devices.append({"deviceId": dev_id, "label": label, "isDefault": is_default})
+
+        clean_sessions: list[dict[str, Any]] = []
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                raise ProtocolValidationError("invalid_audio_session", "session must be an object")
+            tab_id = sess.get("tabId")
+            if isinstance(tab_id, bool) or not isinstance(tab_id, int) or tab_id <= 0:
+                raise ProtocolValidationError("invalid_audio_session", "invalid tabId")
+            title = sess.get("title", "")
+            hostname = sess.get("hostname", "")
+            sink_id = sess.get("sinkId", "")
+            device_label = sess.get("deviceLabel", "System Default")
+            status = sess.get("status", "active")
+            vol = sess.get("volume", 1.0)
+            muted = sess.get("muted", False)
+            eq = sess.get("eq", {})
+            if not isinstance(title, str) or len(title) > MAX_TITLE_LENGTH:
+                raise ProtocolValidationError("invalid_audio_session", "invalid title")
+            if not isinstance(hostname, str) or len(hostname) > MAX_HOSTNAME_LENGTH:
+                raise ProtocolValidationError("invalid_audio_session", "invalid hostname")
+            if not isinstance(sink_id, str) or len(sink_id) > MAX_ID_LENGTH:
+                raise ProtocolValidationError("invalid_audio_session", "invalid sinkId")
+            if not isinstance(device_label, str) or len(device_label) > MAX_TITLE_LENGTH:
+                raise ProtocolValidationError("invalid_audio_session", "invalid deviceLabel")
+            if status not in ("active", "disconnected", "error", "stopped"):
+                raise ProtocolValidationError("invalid_audio_session", "invalid status")
+            if isinstance(vol, bool) or not isinstance(vol, (int, float)) or not (0.0 <= float(vol) <= 1.0):
+                raise ProtocolValidationError("invalid_audio_session", "invalid volume")
+            if not isinstance(muted, bool):
+                raise ProtocolValidationError("invalid_audio_session", "invalid muted")
+            if not isinstance(eq, dict):
+                raise ProtocolValidationError("invalid_audio_session", "invalid eq")
+            gains = eq.get("gains", [0] * 10)
+            if not isinstance(gains, list) or len(gains) != 10:
+                raise ProtocolValidationError("invalid_audio_session", "eq.gains must have 10 items")
+            clean_gains: list[float] = []
+            for g in gains:
+                if isinstance(g, bool) or not isinstance(g, (int, float)) or not (-12.0 <= float(g) <= 12.0):
+                    raise ProtocolValidationError("invalid_audio_session", "invalid eq gain")
+                clean_gains.append(float(g))
+            outputs = sess.get("outputs", [])
+            if not isinstance(outputs, list) or len(outputs) > MAX_AUDIO_DEVICES:
+                raise ProtocolValidationError("invalid_audio_session", "invalid outputs")
+            clean_outputs: list[dict[str, Any]] = []
+            for out in outputs:
+                if not isinstance(out, dict):
+                    raise ProtocolValidationError("invalid_audio_session", "output must be an object")
+                o_sink = out.get("sinkId", "")
+                o_label = out.get("deviceLabel", "System Default")
+                o_delay = out.get("delayMs", 0)
+                o_vol = out.get("volume", 1.0)
+                o_status = out.get("status", "active")
+                if not isinstance(o_sink, str) or len(o_sink) > MAX_ID_LENGTH:
+                    raise ProtocolValidationError("invalid_audio_session", "invalid output sinkId")
+                if not isinstance(o_label, str) or len(o_label) > MAX_TITLE_LENGTH:
+                    raise ProtocolValidationError("invalid_audio_session", "invalid output deviceLabel")
+                if isinstance(o_delay, bool) or not isinstance(o_delay, (int, float)) or not (0 <= float(o_delay) <= 1000):
+                    raise ProtocolValidationError("invalid_audio_session", "invalid output delayMs")
+                if isinstance(o_vol, bool) or not isinstance(o_vol, (int, float)) or not (0.0 <= float(o_vol) <= 1.0):
+                    raise ProtocolValidationError("invalid_audio_session", "invalid output volume")
+                if o_status not in ("active", "disconnected", "error", "stopped"):
+                    raise ProtocolValidationError("invalid_audio_session", "invalid output status")
+                clean_outputs.append(
+                    {
+                        "sinkId": o_sink,
+                        "deviceLabel": o_label,
+                        "delayMs": int(round(float(o_delay))),
+                        "volume": float(o_vol),
+                        "status": o_status,
+                    }
+                )
+            clean_sessions.append(
+                {
+                    "tabId": tab_id,
+                    "title": title,
+                    "hostname": hostname,
+                    "sinkId": sink_id,
+                    "deviceLabel": device_label,
+                    "outputs": clean_outputs,
+                    "volume": float(vol),
+                    "muted": muted,
+                    "eq": {
+                        "enabled": bool(eq.get("enabled", False)),
+                        "preset": str(eq.get("preset", "Flat"))[:32],
+                        "gains": clean_gains,
+                    },
+                    "status": status,
+                }
+            )
+        return {**raw, "devices": clean_devices, "sessions": clean_sessions}
+
+    elif msg_type == "audio_control":
+        _require_str(raw, "target_instance_id", MAX_ID_LENGTH)
+        tab_id = raw.get("tab_id")
+        if isinstance(tab_id, bool) or not isinstance(tab_id, int) or tab_id <= 0:
+            raise ProtocolValidationError("invalid_tab_id", "tab_id must be a positive integer")
+        cmd = _require_str(raw, "command", 32)
+        if cmd not in ALLOWED_AUDIO_COMMANDS:
+            raise ProtocolValidationError("invalid_audio_command", "Unsupported audio command")
+        payload = raw.get("payload")
+        if not isinstance(payload, dict):
+            raise ProtocolValidationError("invalid_payload", "payload must be an object")
+        return dict(raw)
+
+    elif msg_type == "audio_prefs_update":
+        presets = raw.get("mix_presets")
+        masters = raw.get("master_volumes")
+        if not isinstance(presets, list) or len(presets) > MAX_MIX_PRESETS:
+            raise ProtocolValidationError("invalid_mix_presets", "mix_presets must be a bounded list")
+        if not isinstance(masters, dict) or len(masters) > MAX_AUDIO_DEVICES:
+            raise ProtocolValidationError("invalid_master_volumes", "master_volumes must be a bounded dict")
+        return dict(raw)
 
     return dict(raw)

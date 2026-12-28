@@ -1,8 +1,14 @@
 import {
+  EQ_BAND_LABELS,
+  EQ_PRESETS,
+  STORAGE_REMOTE_AUDIO_PEERS,
+  createDefaultEqState,
   isAudioEligibleUrl,
   type AudioDeviceInfo,
+  type AudioEqState,
   type AudioSessionInfo,
   type AudioStateSnapshot,
+  type RemoteAudioPeerState,
 } from "../shared/audio.js";
 import type {
   BrowserMirrorInfo,
@@ -72,6 +78,14 @@ let currentData: ShelfDataResponse | null = null;
 let localTabs: LocalTabItem[] = [];
 let audioState: AudioStateSnapshot | null = null;
 let audioTabs: chrome.tabs.Tab[] = [];
+let audioFocusedWinId = -1;
+let remoteAudioPeers: RemoteAudioPeerState[] = [];
+const expandedEqTabIds = new Set<string>();
+const expandedDelayTabIds = new Set<string>();
+const previouslyRoutedTabIds = new Set<number>();
+let openOutputPopoverKey: string | null = null;
+const outputPopoverModes = new Map<string, "single" | "multi">();
+const selectedPresetByKey = new Map<string, string>();
 let currentMode: PopupMode = "shelf";
 const selectedTabIds = new Set<number>();
 
@@ -883,6 +897,7 @@ function updateActionButtons(): void {
 
 function renderActiveView(): void {
   if (!currentData) return;
+  const prevScroll = tabListEl.scrollTop;
   updateActionButtons();
   tabListEl.replaceChildren();
   if (currentMode === "shelf") {
@@ -892,6 +907,7 @@ function renderActiveView(): void {
   } else {
     renderLocalBoxMode(currentMode);
   }
+  tabListEl.scrollTop = prevScroll;
 }
 
 function isAudioEligibleTab(tab: chrome.tabs.Tab): boolean {
@@ -916,19 +932,31 @@ async function unlockAudioDevices(): Promise<void> {
 }
 
 async function loadAudioState(): Promise<void> {
-  const [stateRes, tabs, currentWin] = await Promise.all([
+  const [stateRes, tabs, currentWin, remoteStored] = await Promise.all([
     chrome.runtime.sendMessage({ action: "audio_get_state" }) as Promise<
-      AudioStateSnapshot & { ok?: boolean }
+      AudioStateSnapshot & { ok?: boolean; previouslyRoutedTabIds?: number[] }
     >,
     chrome.tabs.query({ windowType: "normal" }),
     chrome.windows.getLastFocused().catch(() => null),
+    chrome.storage.local.get(STORAGE_REMOTE_AUDIO_PEERS),
   ]);
   const focusedWinId = currentWin?.id ?? -1;
+  audioFocusedWinId = focusedWinId;
+  remoteAudioPeers =
+    (remoteStored[STORAGE_REMOTE_AUDIO_PEERS] as RemoteAudioPeerState[] | undefined) ?? [];
   audioState = {
     unlocked: Boolean(stateRes?.unlocked),
     devices: stateRes?.devices ?? [],
     sessions: stateRes?.sessions ?? [],
+    masterVolumes: stateRes?.masterVolumes ?? {},
+    mixPresets: stateRes?.mixPresets ?? [],
   };
+  for (const id of stateRes?.previouslyRoutedTabIds ?? []) {
+    previouslyRoutedTabIds.add(id);
+  }
+  for (const s of audioState.sessions) {
+    previouslyRoutedTabIds.add(s.tabId);
+  }
   const sessionMap = new Map<number, AudioSessionInfo>(
     audioState.sessions.map((s) => [s.tabId, s])
   );
@@ -977,6 +1005,104 @@ function renderAudioMode(): void {
     banner.appendChild(text);
     banner.appendChild(unlockBtn);
     tabListEl.appendChild(banner);
+  } else if (devices.length > 0) {
+    const mastersCard = document.createElement("div");
+    mastersCard.className = "audio-masters-card";
+    const mastersTitle = document.createElement("div");
+    mastersTitle.className = "audio-masters-title";
+    mastersTitle.textContent = "Output Master Volume";
+    mastersCard.appendChild(mastersTitle);
+
+    const mastersMap = state.masterVolumes ?? {};
+    for (const dev of devices) {
+      const key = dev.deviceId || "default";
+      const entry = mastersMap[key] ?? { volume: 1, muted: false };
+      const mRow = document.createElement("div");
+      mRow.className = "audio-master-row";
+
+      const mMuteBtn = document.createElement("button");
+      mMuteBtn.type = "button";
+      mMuteBtn.className = entry.muted ? "audio-icon-btn muted" : "audio-icon-btn";
+      mMuteBtn.style.width = "22px";
+      mMuteBtn.style.height = "22px";
+      mMuteBtn.textContent = entry.muted ? "🔇" : "🔊";
+      mMuteBtn.title = entry.muted ? `Unmute ${dev.label}` : `Mute ${dev.label}`;
+
+      const mName = document.createElement("span");
+      mName.className = "audio-master-name";
+      mName.textContent = dev.label;
+      mName.title = dev.label;
+
+      const mSlider = document.createElement("input");
+      mSlider.type = "range";
+      mSlider.min = "0";
+      mSlider.max = "100";
+      mSlider.step = "1";
+      const initPct = entry.muted ? 0 : Math.round((entry.volume ?? 1) * 100);
+      mSlider.value = String(initPct);
+
+      const mVal = document.createElement("span");
+      mVal.className = "audio-volume-val";
+      mVal.textContent = `${initPct}%`;
+
+      mMuteBtn.addEventListener("click", () => {
+        const nextMuted = !entry.muted;
+        entry.muted = nextMuted;
+        mastersMap[key] = entry;
+        mMuteBtn.className = nextMuted ? "audio-icon-btn muted" : "audio-icon-btn";
+        mMuteBtn.textContent = nextMuted ? "🔇" : "🔊";
+        const pct = nextMuted ? 0 : Math.round((entry.volume ?? 1) * 100);
+        mSlider.value = String(pct);
+        mVal.textContent = `${pct}%`;
+        void chrome.runtime.sendMessage({
+          action: "audio_set_master_mute",
+          sinkId: dev.deviceId,
+          muted: nextMuted,
+        });
+      });
+
+      let masterTimer: number | null = null;
+      mSlider.addEventListener("input", () => {
+        const pct = Number(mSlider.value);
+        mVal.textContent = `${pct}%`;
+        const vol = pct / 100;
+        entry.volume = vol;
+        if (pct > 0 && entry.muted) {
+          entry.muted = false;
+          mMuteBtn.className = "audio-icon-btn";
+          mMuteBtn.textContent = "🔊";
+        }
+        mastersMap[key] = entry;
+        if (masterTimer === null) {
+          masterTimer = window.setTimeout(() => {
+            masterTimer = null;
+            void chrome.runtime.sendMessage({
+              action: "audio_set_master_volume",
+              sinkId: dev.deviceId,
+              volume: Number(mSlider.value) / 100,
+            });
+          }, 60);
+        }
+      });
+      mSlider.addEventListener("change", () => {
+        if (masterTimer !== null) {
+          window.clearTimeout(masterTimer);
+          masterTimer = null;
+        }
+        void chrome.runtime.sendMessage({
+          action: "audio_set_master_volume",
+          sinkId: dev.deviceId,
+          volume: Number(mSlider.value) / 100,
+        });
+      });
+
+      mRow.appendChild(mMuteBtn);
+      mRow.appendChild(mName);
+      mRow.appendChild(mSlider);
+      mRow.appendChild(mVal);
+      mastersCard.appendChild(mRow);
+    }
+    tabListEl.appendChild(mastersCard);
   }
 
   const query = searchInput.value.trim().toLowerCase();
@@ -987,7 +1113,7 @@ function renderAudioMode(): void {
     return title.includes(query) || host.includes(query);
   });
 
-  if (visible.length === 0) {
+  if (visible.length === 0 && remoteAudioPeers.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty";
     empty.textContent = query
@@ -996,6 +1122,663 @@ function renderAudioMode(): void {
     tabListEl.appendChild(empty);
     return;
   }
+
+  const getSessionOutputs = (session: AudioSessionInfo | undefined) => {
+    if (!session) return [];
+    if (session.outputs && session.outputs.length > 0) return session.outputs;
+    return [
+      {
+        sinkId: session.sinkId,
+        deviceLabel: session.deviceLabel,
+        delayMs: 0,
+        status: session.status,
+        error: session.error,
+      },
+    ];
+  };
+
+  const renderOutputPicker = (
+    row: HTMLDivElement,
+    controls: HTMLDivElement,
+    key: string,
+    devices: AudioDeviceInfo[],
+    session: AudioSessionInfo | undefined,
+    callbacks: {
+      onSingleSelect: (sinkId: string, deviceLabel: string) => void;
+      onMultiToggle: (sinkId: string, deviceLabel: string, currentlySelected: boolean) => void;
+    }
+  ): { trigger: HTMLButtonElement; popover: HTMLDivElement | null } => {
+    const activeOutputs = getSessionOutputs(session);
+    const activeSinkIds = new Set(activeOutputs.map((o) => o.sinkId));
+    const currentModeForKey =
+      outputPopoverModes.get(key) ?? (activeOutputs.length > 1 ? "multi" : "single");
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "audio-output-trigger";
+    const triggerLabel = document.createElement("span");
+    triggerLabel.className = "audio-output-trigger-label";
+    if (activeOutputs.length > 1) {
+      triggerLabel.textContent = `${activeOutputs.length} Outputs`;
+    } else if (activeOutputs.length === 1 && session) {
+      triggerLabel.textContent = activeOutputs[0]?.deviceLabel || "System Default";
+    } else {
+      triggerLabel.textContent = devices[0]?.label || "System Default";
+    }
+    const chevron = document.createElement("span");
+    chevron.textContent = openOutputPopoverKey === key ? "▴" : "▾";
+    trigger.appendChild(triggerLabel);
+    trigger.appendChild(chevron);
+    trigger.addEventListener("click", () => {
+      openOutputPopoverKey = openOutputPopoverKey === key ? null : key;
+      renderActiveView();
+    });
+    controls.appendChild(trigger);
+
+    let popover: HTMLDivElement | null = null;
+    if (openOutputPopoverKey === key) {
+      popover = document.createElement("div");
+      popover.className = "audio-output-popover";
+
+      const modeSwitch = document.createElement("div");
+      modeSwitch.className = "audio-mode-switch";
+
+      const singleBtn = document.createElement("button");
+      singleBtn.type = "button";
+      singleBtn.className =
+        currentModeForKey === "single" ? "audio-mode-btn active" : "audio-mode-btn";
+      singleBtn.textContent = currentModeForKey === "single" ? "● Single" : "○ Single";
+      singleBtn.addEventListener("click", () => {
+        outputPopoverModes.set(key, "single");
+        if (activeOutputs.length > 1 && activeOutputs[0]) {
+          callbacks.onSingleSelect(activeOutputs[0].sinkId, activeOutputs[0].deviceLabel);
+        } else {
+          renderActiveView();
+        }
+      });
+
+      const multiBtn = document.createElement("button");
+      multiBtn.type = "button";
+      multiBtn.className =
+        currentModeForKey === "multi" ? "audio-mode-btn active" : "audio-mode-btn";
+      multiBtn.textContent = currentModeForKey === "multi" ? "● Multi" : "○ Multi";
+      multiBtn.addEventListener("click", () => {
+        outputPopoverModes.set(key, "multi");
+        renderActiveView();
+      });
+
+      modeSwitch.appendChild(singleBtn);
+      modeSwitch.appendChild(multiBtn);
+      popover.appendChild(modeSwitch);
+
+      const devList = document.createElement("div");
+      devList.className = "audio-device-list";
+      for (const dev of devices) {
+        const isSelected = activeSinkIds.has(dev.deviceId);
+        const itemBtn = document.createElement("button");
+        itemBtn.type = "button";
+        itemBtn.className = isSelected ? "audio-device-item selected" : "audio-device-item";
+
+        if (currentModeForKey === "multi") {
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.checked = isSelected;
+          box.style.margin = "0";
+          box.style.pointerEvents = "none";
+          box.style.accentColor = "#2563eb";
+          itemBtn.appendChild(box);
+        } else {
+          const chk = document.createElement("span");
+          chk.className = "audio-device-check";
+          chk.textContent = isSelected ? "✓" : "";
+          itemBtn.appendChild(chk);
+        }
+
+        const lbl = document.createElement("span");
+        lbl.textContent = dev.label;
+        lbl.style.overflow = "hidden";
+        lbl.style.textOverflow = "ellipsis";
+        lbl.style.whiteSpace = "nowrap";
+
+        itemBtn.appendChild(lbl);
+        itemBtn.addEventListener("click", () => {
+          if (currentModeForKey === "single") {
+            openOutputPopoverKey = null;
+            callbacks.onSingleSelect(dev.deviceId, dev.label);
+          } else {
+            callbacks.onMultiToggle(dev.deviceId, dev.label, isSelected);
+          }
+        });
+        devList.appendChild(itemBtn);
+      }
+      popover.appendChild(devList);
+    }
+
+    return { trigger, popover };
+  };
+
+  const appendSessionControls = (
+    row: HTMLDivElement,
+    controls: HTMLDivElement,
+    outputPopover: HTMLDivElement | null,
+    session: AudioSessionInfo,
+    eqKey: string,
+    actions: {
+      onRemoveOutput: (sinkId: string) => void;
+      onDelay: (sinkId: string, delayMs: number) => void;
+      onOutputVolume: (sinkId: string, volume: number) => void;
+      onApplyPreset: (presetId: string) => void;
+      onMute: (muted: boolean) => void;
+      onVolume: (volume: number) => void;
+      onEq: (eq: AudioEqState) => void;
+      onStop: () => void;
+    }
+  ): HTMLButtonElement => {
+    const activeOutputs = getSessionOutputs(session);
+    const hasDelay = activeOutputs.some((o) => (o.delayMs ?? 0) > 0);
+    const isDelayOpen = expandedDelayTabIds.has(eqKey);
+    const delayBtn = document.createElement("button");
+    delayBtn.type = "button";
+    delayBtn.className = isDelayOpen || hasDelay ? "audio-icon-btn active" : "audio-icon-btn";
+    delayBtn.title = "Toggle Output Mix & Delay (ms)";
+    delayBtn.textContent = "Mix";
+    delayBtn.addEventListener("click", () => {
+      if (expandedDelayTabIds.has(eqKey)) {
+        expandedDelayTabIds.delete(eqKey);
+      } else {
+        expandedDelayTabIds.add(eqKey);
+      }
+      renderActiveView();
+    });
+    controls.appendChild(delayBtn);
+
+    const eqBtn = document.createElement("button");
+    eqBtn.type = "button";
+    const isEqOpen = expandedEqTabIds.has(eqKey);
+    eqBtn.className =
+      isEqOpen || session.eq?.enabled ? "audio-icon-btn active" : "audio-icon-btn";
+    eqBtn.title = "Toggle 10-Band Equalizer";
+    eqBtn.textContent = "EQ";
+    eqBtn.addEventListener("click", () => {
+      if (expandedEqTabIds.has(eqKey)) {
+        expandedEqTabIds.delete(eqKey);
+      } else {
+        expandedEqTabIds.add(eqKey);
+      }
+      renderActiveView();
+    });
+    controls.appendChild(eqBtn);
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "audio-icon-btn";
+    stopBtn.title = "Stop routing & restore normal playback";
+    stopBtn.textContent = "✕";
+    stopBtn.addEventListener("click", () => {
+      expandedEqTabIds.delete(eqKey);
+      expandedDelayTabIds.delete(eqKey);
+      if (openOutputPopoverKey === eqKey) openOutputPopoverKey = null;
+      actions.onStop();
+    });
+    controls.appendChild(stopBtn);
+    row.appendChild(controls);
+    if (outputPopover) {
+      row.appendChild(outputPopover);
+    }
+
+    const volRow = document.createElement("div");
+    volRow.className = "audio-volume-row";
+
+    const muteBtn = document.createElement("button");
+    muteBtn.type = "button";
+    muteBtn.className = session.muted ? "audio-icon-btn muted" : "audio-icon-btn";
+    muteBtn.title = session.muted ? "Unmute tab" : "Mute tab";
+    muteBtn.textContent = session.muted ? "🔇" : "🔊";
+
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "100";
+    slider.step = "1";
+    const initialPct = session.muted ? 0 : Math.round((session.volume ?? 1) * 100);
+    slider.value = String(initialPct);
+
+    const volVal = document.createElement("span");
+    volVal.className = "audio-volume-val";
+    volVal.textContent = `${initialPct}%`;
+
+    muteBtn.addEventListener("click", () => {
+      const nextMuted = !session.muted;
+      session.muted = nextMuted;
+      muteBtn.className = nextMuted ? "audio-icon-btn muted" : "audio-icon-btn";
+      muteBtn.textContent = nextMuted ? "🔇" : "🔊";
+      muteBtn.title = nextMuted ? "Unmute tab" : "Mute tab";
+      const pct = nextMuted ? 0 : Math.round((session.volume ?? 1) * 100);
+      slider.value = String(pct);
+      volVal.textContent = `${pct}%`;
+      actions.onMute(nextMuted);
+    });
+
+      let volTimer: number | null = null;
+      slider.addEventListener("input", () => {
+        const pct = Number(slider.value);
+        volVal.textContent = `${pct}%`;
+        const nextVol = pct / 100;
+        session.volume = nextVol;
+        if (pct > 0 && session.muted) {
+          session.muted = false;
+          muteBtn.className = "audio-icon-btn";
+          muteBtn.textContent = "🔊";
+          muteBtn.title = "Mute tab";
+        }
+        if (volTimer === null) {
+          volTimer = window.setTimeout(() => {
+            volTimer = null;
+            actions.onVolume(Number(slider.value) / 100);
+          }, 60);
+        }
+      });
+      slider.addEventListener("change", () => {
+        if (volTimer !== null) {
+          window.clearTimeout(volTimer);
+          volTimer = null;
+        }
+        actions.onVolume(Number(slider.value) / 100);
+      });
+
+    volRow.appendChild(muteBtn);
+    volRow.appendChild(slider);
+    volRow.appendChild(volVal);
+    row.appendChild(volRow);
+
+    if (isDelayOpen && activeOutputs.length > 0) {
+      const outList = document.createElement("div");
+      outList.className = "audio-outputs-list";
+
+      const isLocal = eqKey.startsWith("local:");
+      const localTabId = isLocal ? Number(eqKey.slice("local:".length)) : 0;
+      const presetsBox = document.createElement("div");
+      presetsBox.className = "audio-mix-presets";
+
+      const savedPresets = state.mixPresets ?? [];
+      const loadRow = document.createElement("div");
+      loadRow.className = "audio-mix-row";
+
+      const presetSel = document.createElement("select");
+      presetSel.setAttribute("aria-label", "Saved mix presets");
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent =
+        savedPresets.length > 0 ? "Load saved mix…" : "No saved mixes yet";
+      presetSel.appendChild(placeholder);
+      presetSel.disabled = savedPresets.length === 0;
+      for (const p of savedPresets) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        const summary = p.outputs
+          .map((o) => `${o.deviceLabel.split(" (")[0]} (${o.delayMs}ms)`)
+          .join(" + ");
+        opt.textContent = `${p.name} — ${summary}`;
+        presetSel.appendChild(opt);
+      }
+
+      const savedSelectedId = selectedPresetByKey.get(eqKey) ?? "";
+      const hasValidSavedSelection = savedPresets.some((p) => p.id === savedSelectedId);
+      if (hasValidSavedSelection) {
+        presetSel.value = savedSelectedId;
+      } else {
+        selectedPresetByKey.delete(eqKey);
+      }
+
+      const applyBtn = document.createElement("button");
+      applyBtn.type = "button";
+      applyBtn.textContent = "Apply";
+      applyBtn.disabled = !hasValidSavedSelection;
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "audio-icon-btn";
+      delBtn.textContent = "✕";
+      delBtn.title = "Delete selected mix preset";
+      delBtn.disabled = !hasValidSavedSelection;
+
+      presetSel.addEventListener("change", () => {
+        const hasSel = Boolean(presetSel.value);
+        if (hasSel) {
+          selectedPresetByKey.set(eqKey, presetSel.value);
+        } else {
+          selectedPresetByKey.delete(eqKey);
+        }
+        applyBtn.disabled = !hasSel;
+        delBtn.disabled = !hasSel;
+      });
+
+      applyBtn.addEventListener("click", () => {
+        if (!presetSel.value) return;
+        errorEl.textContent = "";
+        actions.onApplyPreset(presetSel.value);
+      });
+
+      delBtn.addEventListener("click", () => {
+        if (!presetSel.value) return;
+        void chrome.runtime
+          .sendMessage({
+            action: "audio_delete_mix_preset",
+            presetId: presetSel.value,
+          })
+          .then(() => {
+            setNotice("Deleted mix preset");
+            void loadAudioState();
+          });
+      });
+
+      loadRow.appendChild(presetSel);
+      loadRow.appendChild(applyBtn);
+      loadRow.appendChild(delBtn);
+      presetsBox.appendChild(loadRow);
+
+      const saveRow = document.createElement("form");
+      saveRow.className = "audio-mix-row";
+      const nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.maxLength = 48;
+      nameInput.placeholder = "Save current mix & delays as…";
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "primary";
+      saveBtn.textContent = "Save";
+
+      saveRow.addEventListener("submit", (e) => {
+        e.preventDefault();
+        errorEl.textContent = "";
+        void chrome.runtime
+          .sendMessage({
+            action: "audio_save_mix_preset",
+            tabId: localTabId,
+            name: nameInput.value,
+            outputs: activeOutputs.map((o) => ({
+              sinkId: o.sinkId,
+              deviceLabel: o.deviceLabel,
+              delayMs: o.delayMs ?? 0,
+              volume: o.volume ?? 1,
+            })),
+            volume: session.volume ?? 1,
+            muted: Boolean(session.muted),
+            eq: session.eq ?? createDefaultEqState(),
+          })
+          .then((res: { ok?: boolean; error?: string }) => {
+            if (res?.ok) {
+              nameInput.value = "";
+              setNotice("Saved mix preset");
+              void loadAudioState();
+            } else {
+              errorEl.textContent = res?.error ?? "Failed to save mix preset.";
+            }
+          });
+      });
+
+      saveRow.appendChild(nameInput);
+      saveRow.appendChild(saveBtn);
+      presetsBox.appendChild(saveRow);
+      outList.appendChild(presetsBox);
+
+      for (const out of activeOutputs) {
+        const item = document.createElement("div");
+        item.className = "audio-output-item";
+
+        const itemHead = document.createElement("div");
+        itemHead.className = "audio-output-item-head";
+        const nameEl = document.createElement("span");
+        nameEl.textContent = out.deviceLabel;
+        nameEl.style.overflow = "hidden";
+        nameEl.style.textOverflow = "ellipsis";
+        nameEl.style.whiteSpace = "nowrap";
+
+        const right = document.createElement("div");
+        right.className = "row-actions";
+        const st = document.createElement("span");
+        if (out.status === "disconnected") {
+          st.className = "audio-status disconnected";
+          st.textContent = "Disconnected";
+        } else {
+          st.className = "audio-status routed";
+          st.textContent = "✓";
+        }
+        right.appendChild(st);
+        if (activeOutputs.length > 1) {
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "audio-icon-btn";
+          rmBtn.style.width = "20px";
+          rmBtn.style.height = "20px";
+          rmBtn.textContent = "✕";
+          rmBtn.title = `Remove ${out.deviceLabel}`;
+          rmBtn.addEventListener("click", () => {
+            actions.onRemoveOutput(out.sinkId);
+          });
+          right.appendChild(rmBtn);
+        }
+        itemHead.appendChild(nameEl);
+        itemHead.appendChild(right);
+        item.appendChild(itemHead);
+
+        if (activeOutputs.length > 1) {
+          const outVolRow = document.createElement("div");
+          outVolRow.className = "audio-delay-row";
+          const outVolLbl = document.createElement("span");
+          outVolLbl.textContent = "Vol";
+          const outVolSlider = document.createElement("input");
+          outVolSlider.type = "range";
+          outVolSlider.min = "0";
+          outVolSlider.max = "100";
+          outVolSlider.step = "1";
+          const initOutVol = Math.round((out.volume ?? 1) * 100);
+          outVolSlider.value = String(initOutVol);
+          const outVolVal = document.createElement("span");
+          outVolVal.className = "audio-delay-val";
+          outVolVal.textContent = `${initOutVol}%`;
+
+          let outVolTimer: number | null = null;
+          outVolSlider.addEventListener("input", () => {
+            const pct = Number(outVolSlider.value);
+            outVolVal.textContent = `${pct}%`;
+            const vol = pct / 100;
+            out.volume = vol;
+            if (outVolTimer === null) {
+              outVolTimer = window.setTimeout(() => {
+                outVolTimer = null;
+                actions.onOutputVolume(out.sinkId, Number(outVolSlider.value) / 100);
+              }, 60);
+            }
+          });
+          outVolSlider.addEventListener("change", () => {
+            if (outVolTimer !== null) {
+              window.clearTimeout(outVolTimer);
+              outVolTimer = null;
+            }
+            actions.onOutputVolume(out.sinkId, Number(outVolSlider.value) / 100);
+          });
+
+          outVolRow.appendChild(outVolLbl);
+          outVolRow.appendChild(outVolSlider);
+          outVolRow.appendChild(outVolVal);
+          item.appendChild(outVolRow);
+        }
+
+        const delayRow = document.createElement("div");
+        delayRow.className = "audio-delay-row";
+        const delayLbl = document.createElement("span");
+        delayLbl.textContent = "Delay";
+        const delaySlider = document.createElement("input");
+        delaySlider.type = "range";
+        delaySlider.min = "0";
+        delaySlider.max = "1000";
+        delaySlider.step = "5";
+        const initDelay = Math.round(out.delayMs ?? 0);
+        delaySlider.value = String(initDelay);
+        const delayVal = document.createElement("span");
+        delayVal.className = "audio-delay-val";
+        delayVal.textContent = `${initDelay} ms`;
+
+        let delayTimer: number | null = null;
+        const flushDelay = (ms: number): void => {
+          if (delayTimer !== null) {
+            window.clearTimeout(delayTimer);
+            delayTimer = null;
+          }
+          actions.onDelay(out.sinkId, ms);
+        };
+
+        delaySlider.addEventListener("input", () => {
+          const ms = Number(delaySlider.value);
+          delayVal.textContent = `${ms} ms`;
+          out.delayMs = ms;
+          delayBtn.className =
+            expandedDelayTabIds.has(eqKey) || activeOutputs.some((o) => (o.delayMs ?? 0) > 0)
+              ? "audio-icon-btn active"
+              : "audio-icon-btn";
+          if (delayTimer === null) {
+            delayTimer = window.setTimeout(() => {
+              delayTimer = null;
+              actions.onDelay(out.sinkId, Number(delaySlider.value));
+            }, 60);
+          }
+        });
+
+        delaySlider.addEventListener("change", () => {
+          flushDelay(Number(delaySlider.value));
+        });
+
+        delayRow.appendChild(delayLbl);
+        delayRow.appendChild(delaySlider);
+        delayRow.appendChild(delayVal);
+        item.appendChild(delayRow);
+        outList.appendChild(item);
+      }
+      row.appendChild(outList);
+    }
+
+    if (expandedEqTabIds.has(eqKey)) {
+      const eqState: AudioEqState = session.eq ?? createDefaultEqState();
+      const eqPanel = document.createElement("div");
+      eqPanel.className = "audio-eq-panel";
+
+      const eqTop = document.createElement("div");
+      eqTop.className = "audio-eq-top";
+
+      const eqToggleLabel = document.createElement("label");
+      eqToggleLabel.className = "audio-eq-toggle";
+      const eqChk = document.createElement("input");
+      eqChk.type = "checkbox";
+      eqChk.checked = eqState.enabled;
+      const eqLabelSpan = document.createElement("span");
+      eqLabelSpan.textContent = "EQ";
+      eqToggleLabel.appendChild(eqChk);
+      eqToggleLabel.appendChild(eqLabelSpan);
+
+      const presetSelect = document.createElement("select");
+      presetSelect.className = "audio-eq-preset";
+      presetSelect.setAttribute("aria-label", "EQ Preset");
+      for (const name of [...Object.keys(EQ_PRESETS), "Custom"]) {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        if (eqState.preset === name) opt.selected = true;
+        presetSelect.appendChild(opt);
+      }
+
+      eqTop.appendChild(eqToggleLabel);
+      eqTop.appendChild(presetSelect);
+      eqPanel.appendChild(eqTop);
+
+      const bandsGrid = document.createElement("div");
+      bandsGrid.className = "audio-eq-bands";
+      const bandSliders: HTMLInputElement[] = [];
+
+      const pushEqUpdate = (): void => {
+        session.eq = {
+          enabled: eqState.enabled,
+          preset: eqState.preset,
+          gains: [...eqState.gains],
+        };
+        eqBtn.className =
+          expandedEqTabIds.has(eqKey) || eqState.enabled
+            ? "audio-icon-btn active"
+            : "audio-icon-btn";
+        actions.onEq(session.eq);
+      };
+
+      eqChk.addEventListener("change", () => {
+        eqState.enabled = eqChk.checked;
+        pushEqUpdate();
+      });
+
+      presetSelect.addEventListener("change", () => {
+        const presetName = presetSelect.value;
+        eqState.preset = presetName;
+        const presetGains = EQ_PRESETS[presetName];
+        if (presetGains) {
+          eqState.gains = [...presetGains];
+          eqState.enabled = true;
+          eqChk.checked = true;
+          bandSliders.forEach((s, idx) => {
+            s.value = String(eqState.gains[idx] ?? 0);
+          });
+        }
+        pushEqUpdate();
+      });
+
+      EQ_BAND_LABELS.forEach((label, idx) => {
+        const bandCol = document.createElement("div");
+        bandCol.className = "audio-eq-band";
+
+        const bandSlider = document.createElement("input");
+        bandSlider.type = "range";
+        bandSlider.min = "-12";
+        bandSlider.max = "12";
+        bandSlider.step = "0.5";
+        bandSlider.value = String(eqState.gains[idx] ?? 0);
+        bandSlider.title = `${label} Hz: ${eqState.gains[idx] ?? 0} dB`;
+        bandSliders.push(bandSlider);
+
+        let eqTimer: number | null = null;
+        bandSlider.addEventListener("input", () => {
+          const val = Number(bandSlider.value);
+          eqState.gains[idx] = val;
+          eqState.preset = "Custom";
+          eqState.enabled = true;
+          eqChk.checked = true;
+          presetSelect.value = "Custom";
+          bandSlider.title = `${label} Hz: ${val} dB`;
+          if (eqTimer === null) {
+            eqTimer = window.setTimeout(() => {
+              eqTimer = null;
+              pushEqUpdate();
+            }, 60);
+          }
+        });
+        bandSlider.addEventListener("change", () => {
+          if (eqTimer !== null) {
+            window.clearTimeout(eqTimer);
+            eqTimer = null;
+          }
+          pushEqUpdate();
+        });
+
+        const bandLabel = document.createElement("div");
+        bandLabel.className = "audio-eq-band-label";
+        bandLabel.innerHTML = `${label}<div class="audio-eq-band-hz">Hz</div>`;
+
+        bandCol.appendChild(bandSlider);
+        bandCol.appendChild(bandLabel);
+        bandsGrid.appendChild(bandCol);
+      });
+
+      eqPanel.appendChild(bandsGrid);
+      row.appendChild(eqPanel);
+    }
+    return eqBtn;
+  };
 
   for (const tab of visible) {
     const tabId = tab.id!;
@@ -1006,16 +1789,31 @@ function renderAudioMode(): void {
     const head = document.createElement("div");
     head.className = "audio-row-head";
 
+    const identity = document.createElement("div");
+    identity.className = "audio-tab-identity";
+
+    const favicon = document.createElement("img");
+    favicon.className = "audio-favicon";
+    favicon.alt = "";
+    favicon.src = tab.favIconUrl || "../../assets/icon-16.png";
+    favicon.addEventListener("error", () => {
+      favicon.src = "../../assets/icon-16.png";
+    });
+
     const meta = document.createElement("div");
     meta.className = "tab-meta";
+    const isFocusedActive = Boolean(tab.active && tab.windowId === audioFocusedWinId);
     const titleEl = document.createElement("div");
     titleEl.className = "tab-title";
-    titleEl.textContent = (tab.active ? "● " : "") + (tab.title || "Untitled");
+    titleEl.textContent = (isFocusedActive ? "● " : "") + (tab.title || "Untitled");
     const subEl = document.createElement("div");
     subEl.className = "tab-sub";
     subEl.textContent = getHostname(tab.url);
     meta.appendChild(titleEl);
     meta.appendChild(subEl);
+
+    identity.appendChild(favicon);
+    identity.appendChild(meta);
 
     const statusBadge = document.createElement("span");
     if (session?.status === "disconnected") {
@@ -1023,7 +1821,8 @@ function renderAudioMode(): void {
       statusBadge.textContent = "Disconnected";
     } else if (session?.status === "active") {
       statusBadge.className = "audio-status routed";
-      statusBadge.textContent = `Routed: ${session.deviceLabel}`;
+      statusBadge.textContent = "✓";
+      statusBadge.title = `Routed: ${session.deviceLabel}`;
     } else if (tab.audible) {
       statusBadge.className = "audio-status";
       statusBadge.textContent = "Playing";
@@ -1032,7 +1831,7 @@ function renderAudioMode(): void {
       statusBadge.textContent = "Normal";
     }
 
-    head.appendChild(meta);
+    head.appendChild(identity);
     head.appendChild(statusBadge);
     row.appendChild(head);
 
@@ -1046,23 +1845,9 @@ function renderAudioMode(): void {
     const controls = document.createElement("div");
     controls.className = "audio-row-controls";
 
-    const select = document.createElement("select");
-    select.setAttribute("aria-label", `Output device for ${tab.title || "tab"}`);
-    for (const dev of devices) {
-      const opt = document.createElement("option");
-      opt.value = dev.deviceId;
-      opt.textContent = dev.label;
-      if (session && session.sinkId === dev.deviceId) {
-        opt.selected = true;
-      }
-      select.appendChild(opt);
-    }
-
-    const applySelectedOutput = (): void => {
+    const localKey = `local:${tabId}`;
+    const routeSingle = (sinkId: string, deviceLabel: string): void => {
       errorEl.textContent = "";
-      const chosenOpt = select.selectedOptions[0];
-      const sinkId = select.value;
-      const deviceLabel = chosenOpt?.textContent || "System Default";
       void chrome.runtime
         .sendMessage({
           action: "audio_route_tab",
@@ -1080,16 +1865,57 @@ function renderAudioMode(): void {
         });
     };
 
-    select.addEventListener("change", applySelectedOutput);
-    controls.appendChild(select);
+    const { popover: localPopover } = renderOutputPicker(
+      row,
+      controls,
+      localKey,
+      devices,
+      session,
+      {
+        onSingleSelect: routeSingle,
+        onMultiToggle: (sinkId, deviceLabel, currentlySelected) => {
+          if (!session) {
+            routeSingle(sinkId, deviceLabel);
+            return;
+          }
+          if (!currentlySelected) {
+            expandedDelayTabIds.add(localKey);
+          }
+          const action = currentlySelected ? "audio_remove_output" : "audio_add_output";
+          void chrome.runtime
+            .sendMessage({ action, tabId, sinkId, deviceLabel })
+            .then(() => void loadAudioState());
+        },
+      }
+    );
 
     if (!session) {
-      const routeBtn = document.createElement("button");
-      routeBtn.type = "button";
-      routeBtn.className = "primary";
-      routeBtn.textContent = "Route";
-      routeBtn.addEventListener("click", applySelectedOutput);
-      controls.appendChild(routeBtn);
+      if (isFocusedActive || previouslyRoutedTabIds.has(tabId)) {
+        const routeBtn = document.createElement("button");
+        routeBtn.type = "button";
+        routeBtn.className = "primary";
+        routeBtn.textContent = "Route";
+        routeBtn.addEventListener("click", () => {
+          const defaultDev = devices[0];
+          routeSingle(defaultDev?.deviceId ?? "", defaultDev?.label ?? "System Default");
+        });
+        controls.appendChild(routeBtn);
+      }
+      if (!isFocusedActive) {
+        const goBtn = document.createElement("button");
+        goBtn.type = "button";
+        goBtn.textContent = "Go to tab";
+        goBtn.title = "Switch to this tab so you can start routing its audio";
+        goBtn.addEventListener("click", () => {
+          const activate = chrome.tabs.update(tabId, { active: true });
+          const focusWin =
+            tab.windowId !== audioFocusedWinId
+              ? chrome.windows.update(tab.windowId, { focused: true })
+              : Promise.resolve();
+          void Promise.all([activate, focusWin]).then(() => window.close());
+        });
+        controls.appendChild(goBtn);
+      }
     }
 
     if (session?.status === "disconnected") {
@@ -1097,49 +1923,221 @@ function renderAudioMode(): void {
       restoreBtn.type = "button";
       restoreBtn.className = "primary";
       restoreBtn.textContent = "Restore Default";
-      restoreBtn.addEventListener("click", () => {
-        errorEl.textContent = "";
-        void chrome.runtime
-          .sendMessage({
-            action: "audio_route_tab",
-            tabId,
-            sinkId: "",
-            deviceLabel: "System Default",
-          })
-          .then((res: { ok?: boolean; error?: string }) => {
-            if (res?.ok) {
-              setNotice("Restored System Default output");
-              void loadAudioState();
-            } else {
-              errorEl.textContent = res?.error ?? "Failed to restore default output.";
-            }
-          });
-      });
+      restoreBtn.addEventListener("click", () => routeSingle("", "System Default"));
       controls.appendChild(restoreBtn);
     }
 
     if (session) {
-      const stopBtn = document.createElement("button");
-      stopBtn.type = "button";
-      stopBtn.textContent = "Stop";
-      stopBtn.addEventListener("click", () => {
-        errorEl.textContent = "";
-        void chrome.runtime
-          .sendMessage({ action: "audio_stop_tab", tabId })
-          .then((res: { ok?: boolean; error?: string }) => {
-            if (res?.ok) {
-              setNotice("Stopped routing; normal playback restored");
-              void loadAudioState();
-            } else {
-              errorEl.textContent = res?.error ?? "Failed to stop routing.";
-            }
+      appendSessionControls(row, controls, localPopover, session, localKey, {
+        onRemoveOutput: (sinkId) => {
+          void chrome.runtime
+            .sendMessage({ action: "audio_remove_output", tabId, sinkId })
+            .then(() => void loadAudioState());
+        },
+        onDelay: (sinkId, delayMs) => {
+          void chrome.runtime.sendMessage({ action: "audio_set_delay", tabId, sinkId, delayMs });
+        },
+        onOutputVolume: (sinkId, volume) => {
+          void chrome.runtime.sendMessage({
+            action: "audio_set_output_volume",
+            tabId,
+            sinkId,
+            volume,
           });
+        },
+        onApplyPreset: (presetId) => {
+          void chrome.runtime
+            .sendMessage({ action: "audio_apply_mix_preset", tabId, presetId })
+            .then((res: { ok?: boolean; error?: string }) => {
+              if (res?.ok) {
+                setNotice("Applied mix preset");
+                void loadAudioState();
+              } else {
+                errorEl.textContent = res?.error ?? "Failed to apply mix preset.";
+              }
+            });
+        },
+        onMute: (muted) => {
+          void chrome.runtime.sendMessage({ action: "audio_set_mute", tabId, muted });
+        },
+        onVolume: (volume) => {
+          void chrome.runtime.sendMessage({ action: "audio_set_volume", tabId, volume });
+        },
+        onEq: (eq) => {
+          void chrome.runtime.sendMessage({ action: "audio_set_eq", tabId, eq });
+        },
+        onStop: () => {
+          errorEl.textContent = "";
+          void chrome.runtime
+            .sendMessage({ action: "audio_stop_tab", tabId })
+            .then((res: { ok?: boolean; error?: string }) => {
+              if (res?.ok) {
+                setNotice("Stopped routing; normal playback restored");
+                void loadAudioState();
+              } else {
+                errorEl.textContent = res?.error ?? "Failed to stop routing.";
+              }
+            });
+        },
       });
-      controls.appendChild(stopBtn);
+    } else {
+      row.appendChild(controls);
+      if (localPopover) row.appendChild(localPopover);
     }
 
-    row.appendChild(controls);
     tabListEl.appendChild(row);
+  }
+
+  for (const peer of remoteAudioPeers) {
+    const peerSessions = peer.sessions.filter((s) => {
+      if (!query) return true;
+      return (
+        s.title.toLowerCase().includes(query) ||
+        s.hostname.toLowerCase().includes(query) ||
+        peer.profile_label.toLowerCase().includes(query)
+      );
+    });
+    if (peerSessions.length === 0) continue;
+
+    const box = document.createElement("section");
+    box.className = "profile-box";
+    const color =
+      peer.profile_color || (peer.browser_family === "brave" ? "#ea580c" : "#2563eb");
+    box.style.borderColor = `${color}55`;
+
+    const hdr = document.createElement("div");
+    hdr.className = "profile-box-header";
+    hdr.style.background = `${color}14`;
+    const left = document.createElement("div");
+    left.className = "profile-box-title";
+    const dot = document.createElement("span");
+    dot.className = "color-dot";
+    dot.style.background = color;
+    const lbl = document.createElement("span");
+    lbl.textContent = `${peer.profile_label} (${peer.browser_family}) — Remote Audio`;
+    left.appendChild(dot);
+    left.appendChild(lbl);
+    hdr.appendChild(left);
+    box.appendChild(hdr);
+
+    const boxBody = document.createElement("div");
+    boxBody.className = "profile-box-tabs";
+
+    const peerDevices =
+      peer.devices.length > 0
+        ? peer.devices
+        : [{ deviceId: "", label: "System Default", isDefault: true }];
+
+    for (const rSession of peerSessions) {
+      const isStopped = rSession.status === "stopped";
+      const rRow = document.createElement("div");
+      rRow.className = isStopped ? "audio-row" : "audio-row active-route";
+
+      const head = document.createElement("div");
+      head.className = "audio-row-head";
+      const meta = document.createElement("div");
+      meta.className = "tab-meta";
+      const titleEl = document.createElement("div");
+      titleEl.className = "tab-title";
+      titleEl.textContent = rSession.title || "Untitled";
+      const subEl = document.createElement("div");
+      subEl.className = "tab-sub";
+      subEl.textContent = rSession.hostname;
+      meta.appendChild(titleEl);
+      meta.appendChild(subEl);
+
+      const badge = document.createElement("span");
+      if (rSession.status === "disconnected") {
+        badge.className = "audio-status disconnected";
+        badge.textContent = "Disconnected";
+      } else if (isStopped) {
+        badge.className = "audio-status";
+        badge.textContent = "Stopped";
+      } else {
+        badge.className = "audio-status routed";
+        badge.textContent = "✓";
+        badge.title = `Routed: ${rSession.deviceLabel}`;
+      }
+      head.appendChild(meta);
+      head.appendChild(badge);
+      rRow.appendChild(head);
+
+      const controls = document.createElement("div");
+      controls.className = "audio-row-controls";
+      const remoteKey = `remote:${peer.instance_id}:${rSession.tabId}`;
+
+      const sendRemote = (command: string, payload: Record<string, unknown>) => {
+        void chrome.runtime.sendMessage({
+          action: "audio_remote_control",
+          targetInstanceId: peer.instance_id,
+          tabId: rSession.tabId,
+          command,
+          payload,
+        });
+      };
+
+      const { popover: remotePopover } = renderOutputPicker(
+        rRow,
+        controls,
+        remoteKey,
+        peerDevices,
+        isStopped ? undefined : rSession,
+        {
+          onSingleSelect: (sinkId, deviceLabel) => {
+            sendRemote("set_sink", { sinkId, deviceLabel });
+          },
+          onMultiToggle: (sinkId, deviceLabel, currentlySelected) => {
+            if (isStopped) {
+              sendRemote("set_sink", { sinkId, deviceLabel });
+              return;
+            }
+            if (!currentlySelected) {
+              expandedDelayTabIds.add(remoteKey);
+            }
+            sendRemote(currentlySelected ? "remove_output" : "add_output", {
+              sinkId,
+              deviceLabel,
+            });
+          },
+        }
+      );
+
+      if (isStopped) {
+        const routeBtn = document.createElement("button");
+        routeBtn.type = "button";
+        routeBtn.className = "primary";
+        routeBtn.textContent = "Route";
+        routeBtn.addEventListener("click", () => {
+          const defaultDev = peerDevices[0];
+          sendRemote("set_sink", {
+            sinkId: defaultDev?.deviceId ?? "",
+            deviceLabel: defaultDev?.label ?? "System Default",
+          });
+        });
+        controls.appendChild(routeBtn);
+        rRow.appendChild(controls);
+        if (remotePopover) rRow.appendChild(remotePopover);
+      } else {
+        appendSessionControls(rRow, controls, remotePopover, rSession, remoteKey, {
+          onRemoveOutput: (sinkId) => sendRemote("remove_output", { sinkId }),
+          onDelay: (sinkId, delayMs) => sendRemote("set_delay", { sinkId, delayMs }),
+          onOutputVolume: (sinkId, volume) => sendRemote("set_output_volume", { sinkId, volume }),
+          onApplyPreset: (presetId) => {
+            sendRemote("apply_preset", { presetId });
+            setNotice("Sent mix preset to remote browser");
+          },
+          onMute: (muted) => sendRemote("set_mute", { muted }),
+          onVolume: (volume) => sendRemote("set_volume", { volume }),
+          onEq: (eq) => sendRemote("set_eq", { eq }),
+          onStop: () => sendRemote("stop", {}),
+        });
+      }
+
+      boxBody.appendChild(rRow);
+    }
+
+    box.appendChild(boxBody);
+    tabListEl.appendChild(box);
   }
 }
 
@@ -1303,8 +2301,18 @@ refreshBtn.addEventListener("click", () => {
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === "local" && changes["synchrome_audio_sessions"] && currentMode === "audio") {
-    void loadAudioState();
+  if (
+    areaName === "local" &&
+    (changes["synchrome_audio_sessions"] ||
+      changes["synchrome_remote_audio_peers"] ||
+      changes["synchrome_mix_presets"] ||
+      changes["synchrome_master_volumes"]) &&
+    currentMode === "audio"
+  ) {
+    const activeEl = document.activeElement;
+    if (!(activeEl instanceof HTMLInputElement && activeEl.type === "range")) {
+      void loadAudioState();
+    }
   }
   if (
     areaName === "local" &&

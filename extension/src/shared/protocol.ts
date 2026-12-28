@@ -1,3 +1,11 @@
+import type {
+  AudioDeviceInfo,
+  AudioMixPreset,
+  MasterOutputVolume,
+  RemoteAudioPeerState,
+  RemoteAudioSessionItem,
+} from "./audio.js";
+
 export const PROTOCOL_VERSION = 1 as const;
 export const NATIVE_HOST_NAME = "com.tabbridge.host";
 
@@ -214,6 +222,50 @@ export interface SettingsUpdateMessage {
   created_at: string;
 }
 
+export type AudioControlCommand =
+  | "set_sink"
+  | "add_output"
+  | "remove_output"
+  | "set_delay"
+  | "set_output_volume"
+  | "set_volume"
+  | "set_mute"
+  | "set_eq"
+  | "apply_preset"
+  | "stop";
+
+export interface AudioStateUpdateMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "audio_state_update";
+  event_id: string;
+  source_instance_id: string;
+  devices: AudioDeviceInfo[];
+  sessions: RemoteAudioSessionItem[];
+  created_at: string;
+}
+
+export interface AudioControlMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "audio_control";
+  event_id: string;
+  source_instance_id: string;
+  target_instance_id: string;
+  tab_id: number;
+  command: AudioControlCommand;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AudioPrefsUpdateMessage {
+  protocol_version: typeof PROTOCOL_VERSION;
+  type: "audio_prefs_update";
+  event_id: string;
+  source_instance_id: string;
+  mix_presets: AudioMixPreset[];
+  master_volumes: Record<string, MasterOutputVolume>;
+  created_at: string;
+}
+
 export type OutboundMessage =
   | HelloMessage
   | PingMessage
@@ -227,7 +279,10 @@ export type OutboundMessage =
   | MirrorControlMessage
   | BrowserMirrorStartMessage
   | BrowserMirrorControlMessage
-  | SettingsUpdateMessage;
+  | SettingsUpdateMessage
+  | AudioStateUpdateMessage
+  | AudioControlMessage
+  | AudioPrefsUpdateMessage;
 
 export interface InboundAckMessage {
   protocol_version: number;
@@ -292,6 +347,31 @@ export interface InboundSharedSettingsMessage {
   duplicate_policy: DuplicatePolicy;
 }
 
+export interface InboundRemoteAudioStateMessage {
+  protocol_version: number;
+  type: "remote_audio_state";
+  event_id: string;
+  peers: RemoteAudioPeerState[];
+}
+
+export interface InboundAudioControlDeliverMessage {
+  protocol_version: number;
+  type: "audio_control_deliver";
+  event_id: string;
+  source_instance_id: string;
+  tab_id: number;
+  command: AudioControlCommand;
+  payload: Record<string, unknown>;
+}
+
+export interface InboundSharedAudioPrefsMessage {
+  protocol_version: number;
+  type: "shared_audio_prefs";
+  event_id: string;
+  mix_presets: AudioMixPreset[];
+  master_volumes: Record<string, MasterOutputVolume>;
+}
+
 export interface InboundErrorMessage {
   protocol_version: number;
   type: "error";
@@ -306,6 +386,9 @@ export type InboundMessage =
   | InboundMirrorDeliverMessage
   | InboundMirrorStateMessage
   | InboundSharedSettingsMessage
+  | InboundRemoteAudioStateMessage
+  | InboundAudioControlDeliverMessage
+  | InboundSharedAudioPrefsMessage
   | InboundErrorMessage;
 
 export interface LocalBridgeStatus {
