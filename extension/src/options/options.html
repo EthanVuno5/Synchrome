@@ -142,6 +142,19 @@
       </div>
     </form>
 
+    <div id="audio-unlock" style="margin-top: 18px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 10px;">
+      <strong style="font-size: 14px;">Audio Output Devices (Per-Tab Routing)</strong>
+      <span class="hint">
+        Chrome requires a one-time microphone permission prompt on this extension page to list
+        speakers and headphones. Synchrome immediately closes the microphone stream
+        (<code>track.stop()</code>) and never records or reads microphone audio.
+      </span>
+      <div class="actions">
+        <button id="btn-unlock-audio" type="button">Unlock Output Devices</button>
+        <span id="audio-unlock-status" class="hint"></span>
+      </div>
+    </div>
+
     <script type="module" src="../../dist/options/options.js"></script>
   </body>
 </html>

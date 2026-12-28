@@ -381,6 +381,62 @@
         color: #5b21b6;
         font-weight: 500;
       }
+      .audio-banner {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid #bfdbfe;
+        background: #eff6ff;
+        color: #1e3a8a;
+        font-size: 11px;
+      }
+      .audio-row {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        flex-shrink: 0;
+      }
+      .audio-row.active-route {
+        border-color: #93c5fd;
+        background: #f8fafc;
+      }
+      .audio-row-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .audio-row-controls {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .audio-row-controls select {
+        flex: 1;
+        min-width: 0;
+      }
+      .audio-status {
+        font-size: 10px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: #e2e8f0;
+        color: #334155;
+        white-space: nowrap;
+      }
+      .audio-status.routed {
+        background: #dcfce7;
+        color: #166534;
+      }
+      .audio-status.disconnected {
+        background: #fee2e2;
+        color: #991b1b;
+      }
     </style>
   </head>
   <body>
@@ -421,6 +477,7 @@
       <button id="tab-send" class="mode-tab" type="button">Send</button>
       <button id="tab-move" class="mode-tab" type="button">Move</button>
       <button id="tab-mirrors" class="mode-tab" type="button">Mirrors</button>
+      <button id="tab-audio" class="mode-tab" type="button">Audio</button>
     </div>
 
     <input

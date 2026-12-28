@@ -1,5 +1,10 @@
 import { filterAndRedactTab } from "../shared/filter.js";
 import {
+  handleAudioRuntimeMessage,
+  handleAudioTabRemoved,
+  reconcileOrphanedAudioSessions,
+} from "./audio_controller.js";
+import {
   NATIVE_HOST_NAME,
   PROTOCOL_VERSION,
   type BrowserFamily,
@@ -1181,6 +1186,7 @@ function rebuildContextMenus(peers: ConnectedPeer[], remoteTabs: RemoteTabItem[]
 chrome.runtime.onInstalled.addListener(() => {
   rebuildContextMenus([]);
   void syncState();
+  void reconcileOrphanedAudioSessions();
 });
 
 chrome.runtime.onStartup.addListener(() => {
@@ -1189,6 +1195,13 @@ chrome.runtime.onStartup.addListener(() => {
     rebuildContextMenus(peers);
   });
   void syncState();
+  void reconcileOrphanedAudioSessions();
+});
+
+chrome.tabCapture.onStatusChanged.addListener((info) => {
+  if (info.status === "stopped" || info.status === "error") {
+    void handleAudioTabRemoved(info.tabId);
+  }
 });
 
 async function sendLinkToRemote(
@@ -1283,6 +1296,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   void handleMirrorTabClosed(tabId);
+  void handleAudioTabRemoved(tabId);
   scheduleSnapshot();
 });
 
@@ -1305,7 +1319,19 @@ chrome.windows.onRemoved.addListener(() => {
   scheduleSnapshot();
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (
+    message &&
+    typeof message === "object" &&
+    typeof (message as Record<string, unknown>).action === "string" &&
+    ((message as Record<string, unknown>).action as string).startsWith("audio_")
+  ) {
+    return handleAudioRuntimeMessage(
+      message as Record<string, unknown>,
+      sender,
+      sendResponse
+    );
+  }
   if (message?.action === "get_shelf_data") {
     void Promise.all([
       chrome.storage.local.get([

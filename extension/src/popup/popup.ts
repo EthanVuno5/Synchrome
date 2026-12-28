@@ -1,3 +1,9 @@
+import {
+  isAudioEligibleUrl,
+  type AudioDeviceInfo,
+  type AudioSessionInfo,
+  type AudioStateSnapshot,
+} from "../shared/audio.js";
 import type {
   BrowserMirrorInfo,
   ConnectedPeer,
@@ -29,7 +35,7 @@ interface LocalTabItem {
   isFocusedTab: boolean;
 }
 
-type PopupMode = "shelf" | "send" | "move" | "mirrors";
+type PopupMode = "shelf" | "send" | "move" | "mirrors" | "audio";
 
 const badgeEl = document.getElementById("conn-badge") as HTMLSpanElement;
 const pauseBtn = document.getElementById("btn-pause") as HTMLButtonElement;
@@ -42,6 +48,7 @@ const shelfModeBtn = document.getElementById("tab-shelf") as HTMLButtonElement;
 const sendModeBtn = document.getElementById("tab-send") as HTMLButtonElement;
 const moveModeBtn = document.getElementById("tab-move") as HTMLButtonElement;
 const mirrorsModeBtn = document.getElementById("tab-mirrors") as HTMLButtonElement;
+const audioModeBtn = document.getElementById("tab-audio") as HTMLButtonElement;
 
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
 const multiBar = document.getElementById("multi-bar") as HTMLDivElement;
@@ -63,6 +70,8 @@ const refreshBtn = document.getElementById("btn-refresh") as HTMLButtonElement;
 
 let currentData: ShelfDataResponse | null = null;
 let localTabs: LocalTabItem[] = [];
+let audioState: AudioStateSnapshot | null = null;
+let audioTabs: chrome.tabs.Tab[] = [];
 let currentMode: PopupMode = "shelf";
 const selectedTabIds = new Set<number>();
 
@@ -878,8 +887,259 @@ function renderActiveView(): void {
   tabListEl.replaceChildren();
   if (currentMode === "shelf") {
     renderShelfMode(currentData.remoteTabs, currentData.settings);
+  } else if (currentMode === "audio") {
+    renderAudioMode();
   } else {
     renderLocalBoxMode(currentMode);
+  }
+}
+
+function isAudioEligibleTab(tab: chrome.tabs.Tab): boolean {
+  return typeof tab.id === "number" && !tab.incognito && isAudioEligibleUrl(tab.url);
+}
+
+function getHostname(url: string | undefined): string {
+  if (!url) return "";
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+async function unlockAudioDevices(): Promise<void> {
+  // Chrome immediately dismisses getUserMedia permission prompts inside extension popups,
+  // so open the extension's Options tab (same origin) to show the browser prompt cleanly.
+  await chrome.tabs.create({
+    url: chrome.runtime.getURL("src/options/options.html#audio-unlock"),
+  });
+}
+
+async function loadAudioState(): Promise<void> {
+  const [stateRes, tabs, currentWin] = await Promise.all([
+    chrome.runtime.sendMessage({ action: "audio_get_state" }) as Promise<
+      AudioStateSnapshot & { ok?: boolean }
+    >,
+    chrome.tabs.query({ windowType: "normal" }),
+    chrome.windows.getLastFocused().catch(() => null),
+  ]);
+  const focusedWinId = currentWin?.id ?? -1;
+  audioState = {
+    unlocked: Boolean(stateRes?.unlocked),
+    devices: stateRes?.devices ?? [],
+    sessions: stateRes?.sessions ?? [],
+  };
+  const sessionMap = new Map<number, AudioSessionInfo>(
+    audioState.sessions.map((s) => [s.tabId, s])
+  );
+  audioTabs = tabs
+    .filter(isAudioEligibleTab)
+    .sort((a, b) => {
+      const aActive = a.active && a.windowId === focusedWinId ? 1 : 0;
+      const bActive = b.active && b.windowId === focusedWinId ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      const aRouted = sessionMap.has(a.id!) ? 1 : 0;
+      const bRouted = sessionMap.has(b.id!) ? 1 : 0;
+      if (aRouted !== bRouted) return bRouted - aRouted;
+      const aAudible = a.audible ? 1 : 0;
+      const bAudible = b.audible ? 1 : 0;
+      if (aAudible !== bAudible) return bAudible - aAudible;
+      return (a.index ?? 0) - (b.index ?? 0);
+    });
+  if (currentMode === "audio") {
+    renderActiveView();
+  }
+}
+
+function renderAudioMode(): void {
+  const state = audioState ?? { unlocked: false, devices: [], sessions: [] };
+  const sessionMap = new Map<number, AudioSessionInfo>(
+    state.sessions.map((s) => [s.tabId, s])
+  );
+  const devices: AudioDeviceInfo[] =
+    state.devices.length > 0
+      ? state.devices
+      : [{ deviceId: "", label: "System Default", isDefault: true }];
+
+  if (!state.unlocked) {
+    const banner = document.createElement("div");
+    banner.className = "audio-banner";
+    const text = document.createElement("span");
+    text.textContent =
+      "To list speakers & headphones, Chrome requires a one-time microphone permission prompt. Synchrome closes the mic immediately and never records.";
+    const unlockBtn = document.createElement("button");
+    unlockBtn.type = "button";
+    unlockBtn.className = "primary";
+    unlockBtn.textContent = "Unlock Output Devices";
+    unlockBtn.addEventListener("click", () => {
+      void unlockAudioDevices();
+    });
+    banner.appendChild(text);
+    banner.appendChild(unlockBtn);
+    tabListEl.appendChild(banner);
+  }
+
+  const query = searchInput.value.trim().toLowerCase();
+  const visible = audioTabs.filter((t) => {
+    if (!query) return true;
+    const title = (t.title ?? "").toLowerCase();
+    const host = getHostname(t.url).toLowerCase();
+    return title.includes(query) || host.includes(query);
+  });
+
+  if (visible.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = query
+      ? "No tabs match your filter."
+      : "No eligible HTTP(S) tabs open for audio routing.";
+    tabListEl.appendChild(empty);
+    return;
+  }
+
+  for (const tab of visible) {
+    const tabId = tab.id!;
+    const session = sessionMap.get(tabId);
+    const row = document.createElement("div");
+    row.className = session ? "audio-row active-route" : "audio-row";
+
+    const head = document.createElement("div");
+    head.className = "audio-row-head";
+
+    const meta = document.createElement("div");
+    meta.className = "tab-meta";
+    const titleEl = document.createElement("div");
+    titleEl.className = "tab-title";
+    titleEl.textContent = (tab.active ? "● " : "") + (tab.title || "Untitled");
+    const subEl = document.createElement("div");
+    subEl.className = "tab-sub";
+    subEl.textContent = getHostname(tab.url);
+    meta.appendChild(titleEl);
+    meta.appendChild(subEl);
+
+    const statusBadge = document.createElement("span");
+    if (session?.status === "disconnected") {
+      statusBadge.className = "audio-status disconnected";
+      statusBadge.textContent = "Disconnected";
+    } else if (session?.status === "active") {
+      statusBadge.className = "audio-status routed";
+      statusBadge.textContent = `Routed: ${session.deviceLabel}`;
+    } else if (tab.audible) {
+      statusBadge.className = "audio-status";
+      statusBadge.textContent = "Playing";
+    } else {
+      statusBadge.className = "audio-status";
+      statusBadge.textContent = "Normal";
+    }
+
+    head.appendChild(meta);
+    head.appendChild(statusBadge);
+    row.appendChild(head);
+
+    if (session?.error) {
+      const errLine = document.createElement("div");
+      errLine.className = "error";
+      errLine.textContent = session.error;
+      row.appendChild(errLine);
+    }
+
+    const controls = document.createElement("div");
+    controls.className = "audio-row-controls";
+
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", `Output device for ${tab.title || "tab"}`);
+    for (const dev of devices) {
+      const opt = document.createElement("option");
+      opt.value = dev.deviceId;
+      opt.textContent = dev.label;
+      if (session && session.sinkId === dev.deviceId) {
+        opt.selected = true;
+      }
+      select.appendChild(opt);
+    }
+
+    const applySelectedOutput = (): void => {
+      errorEl.textContent = "";
+      const chosenOpt = select.selectedOptions[0];
+      const sinkId = select.value;
+      const deviceLabel = chosenOpt?.textContent || "System Default";
+      void chrome.runtime
+        .sendMessage({
+          action: "audio_route_tab",
+          tabId,
+          sinkId,
+          deviceLabel,
+        })
+        .then((res: { ok?: boolean; error?: string }) => {
+          if (res?.ok) {
+            setNotice(`Routed to ${deviceLabel}`);
+            void loadAudioState();
+          } else {
+            errorEl.textContent = res?.error ?? "Failed to route tab audio.";
+          }
+        });
+    };
+
+    select.addEventListener("change", applySelectedOutput);
+    controls.appendChild(select);
+
+    if (!session) {
+      const routeBtn = document.createElement("button");
+      routeBtn.type = "button";
+      routeBtn.className = "primary";
+      routeBtn.textContent = "Route";
+      routeBtn.addEventListener("click", applySelectedOutput);
+      controls.appendChild(routeBtn);
+    }
+
+    if (session?.status === "disconnected") {
+      const restoreBtn = document.createElement("button");
+      restoreBtn.type = "button";
+      restoreBtn.className = "primary";
+      restoreBtn.textContent = "Restore Default";
+      restoreBtn.addEventListener("click", () => {
+        errorEl.textContent = "";
+        void chrome.runtime
+          .sendMessage({
+            action: "audio_route_tab",
+            tabId,
+            sinkId: "",
+            deviceLabel: "System Default",
+          })
+          .then((res: { ok?: boolean; error?: string }) => {
+            if (res?.ok) {
+              setNotice("Restored System Default output");
+              void loadAudioState();
+            } else {
+              errorEl.textContent = res?.error ?? "Failed to restore default output.";
+            }
+          });
+      });
+      controls.appendChild(restoreBtn);
+    }
+
+    if (session) {
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.textContent = "Stop";
+      stopBtn.addEventListener("click", () => {
+        errorEl.textContent = "";
+        void chrome.runtime
+          .sendMessage({ action: "audio_stop_tab", tabId })
+          .then((res: { ok?: boolean; error?: string }) => {
+            if (res?.ok) {
+              setNotice("Stopped routing; normal playback restored");
+              void loadAudioState();
+            } else {
+              errorEl.textContent = res?.error ?? "Failed to stop routing.";
+            }
+          });
+      });
+      controls.appendChild(stopBtn);
+    }
+
+    row.appendChild(controls);
+    tabListEl.appendChild(row);
   }
 }
 
@@ -914,9 +1174,12 @@ function setMode(mode: PopupMode): void {
   sendModeBtn.classList.toggle("active", mode === "send");
   moveModeBtn.classList.toggle("active", mode === "move");
   mirrorsModeBtn.classList.toggle("active", mode === "mirrors");
+  audioModeBtn.classList.toggle("active", mode === "audio");
 
   if (mode === "shelf") {
     renderActiveView();
+  } else if (mode === "audio") {
+    void loadAudioState();
   } else {
     void loadLocalTabs();
   }
@@ -926,6 +1189,7 @@ shelfModeBtn.addEventListener("click", () => setMode("shelf"));
 sendModeBtn.addEventListener("click", () => setMode("send"));
 moveModeBtn.addEventListener("click", () => setMode("move"));
 mirrorsModeBtn.addEventListener("click", () => setMode("mirrors"));
+audioModeBtn.addEventListener("click", () => setMode("audio"));
 
 selectAllChk.addEventListener("change", () => {
   selectedTabIds.clear();
@@ -1039,6 +1303,9 @@ refreshBtn.addEventListener("click", () => {
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && changes["synchrome_audio_sessions"] && currentMode === "audio") {
+    void loadAudioState();
+  }
   if (
     areaName === "local" &&
     (changes["tabbridge_status"] ||
